@@ -2070,6 +2070,8 @@ void ScoreCanvasWindow::stopPlayback(bool stopAudioEngine)
 {
     if (!audioEngine) return;
 
+    const bool wasPlaying = isPlaying;
+
     // Stop the timer first
     if (playbackTimer && playbackTimer->isActive()) {
         playbackTimer->stop();
@@ -2093,6 +2095,12 @@ void ScoreCanvasWindow::stopPlayback(bool stopAudioEngine)
     }
 
     qDebug() << "ScoreCanvas: Playback stopped" << (stopAudioEngine ? "(audio stopped)" : "(audio continues)");
+
+    // The record pass listens for this to finalize its take. Only a transport
+    // that really was running counts - stopPlayback is also called before
+    // starting a new pass.
+    if (wasPlaying)
+        emit playbackStopped();
 }
 
 void ScoreCanvasWindow::play()

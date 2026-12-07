@@ -490,6 +490,13 @@ public:
     };
 
     /**
+     * True when `next` starts inside the continuation window after `prev`'s
+     * end. Shared by chain computation and the VL70-m MIDI bake, so both see
+     * the same chains.
+     */
+    static bool legatoConnects(const Note &prev, const Note &next);
+
+    /**
      * Chain membership for every note in `notes` (index-parallel result).
      */
     static QVector<LegatoChainInfo> computeLegatoChains(const QList<Note> &notes);

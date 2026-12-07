@@ -1479,7 +1479,7 @@ void Track::detectNoteChangesAndInvalidate()
 // True when `next` starts inside the continuation window after `prev`'s end.
 // Mirrors the "a legato note follows" scan in renderNoteImpl, so the score-side
 // view of a chain matches what the renderer does.
-static bool legatoConnects(const Note &prev, const Note &next)
+bool Track::legatoConnects(const Note &prev, const Note &next)
 {
     const double window = std::max(200.0, prev.getDuration() * 0.1);
     const double timeDiff = prev.getEndTime() - next.getStartTime();
@@ -1570,7 +1570,7 @@ QVector<Track::LegatoChainInfo> Track::computeLegatoChains(const QList<Note> &no
         const Note &note = notes[idx];
 
         const int prevIdx = lastOfVariation.value(note.getVariationIndex(), -1);
-        if (prevIdx >= 0 && note.isLegato() && legatoConnects(notes[prevIdx], note)) {
+        if (prevIdx >= 0 && note.isLegato() && Track::legatoConnects(notes[prevIdx], note)) {
             info[idx].isContinuation = true;
             info[idx].chainFirst = info[prevIdx].chainFirst >= 0
                                    ? info[prevIdx].chainFirst : prevIdx;

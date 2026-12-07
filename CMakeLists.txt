@@ -130,8 +130,13 @@ qt_add_executable(Kala
     companionpanel.h companionpanel.cpp
     animapalette.h animapalette.cpp
     midioutput.h midioutput.cpp
+    midiinput.h midiinput.cpp
     midistream.h midistream.cpp
     vl70mrows.h
+    vl70mtuning.h vl70mtuning.cpp
+    vl70mtuningdialog.h vl70mtuningdialog.cpp
+    vl70mtakeconverter.h vl70mtakeconverter.cpp
+    vl70mrecorddialog.h vl70mrecorddialog.cpp
     bandwidthtestdialog.h bandwidthtestdialog.cpp
     audiocapture.h audiocapture.cpp
     bakedialog.h bakedialog.cpp

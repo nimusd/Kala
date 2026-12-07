@@ -268,6 +268,9 @@ public:
     // Expose Timeline for getting now marker position
     Timeline* getTimeline() const { return timeline; }
 
+    // Transport anchor used by the next play/record pass (ms).
+    double getPlaybackStartPosition() const { return playbackStartPosition; }
+
     // Update specified track with loaded sounit info
     void updateSounitTrack(int trackIndex, const QString &sounitName, const QColor &sounitColor);
 
@@ -283,6 +286,7 @@ public slots:
 
 signals:
     void playbackStarted();
+    void playbackStopped();               // Emitted when a running transport stops
     void compositionSettingsChanged();  // Emitted when tempo, time sig, or other settings change
 };
 

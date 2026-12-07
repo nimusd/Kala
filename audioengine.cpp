@@ -1395,12 +1395,36 @@ void AudioEngine::bakeMidiEvents(const QList<Track*> &tracks, double startTimeMs
             continue;
         }
 
+        // Notes are stored in drawing order; the MIDI bake needs start-time
+        // order so it can see the time neighbour. A legato continuation keeps
+        // the module sounding through the boundary: the current note's
+        // note-off and end-resets are suppressed, and the next note's
+        // note-on (while the old is still held) is the legato transition the
+        // WX5 itself sends.
+        QVector<const Note *> midiNotes;
+        for (const Note &n : track->getNotes()) {
+            // No cold-start chase: notes already past at play start are skipped.
+            if (n.getStartTime() < startTimeMs) continue;
+            if (n.getDuration() <= 0.0) continue;
+            SounitGraph *g = track->getGraphForVariation(n.getVariationIndex());
+            if (!g || !g->hasMidiOut() || !g->getMidiContainer()) continue;
+            midiNotes.append(&n);
+        }
+        std::stable_sort(midiNotes.begin(), midiNotes.end(),
+                         [](const Note *a, const Note *b) {
+                             return a->getStartTime() < b->getStartTime();
+                         });
+
         double prevNoteEnd = -1.0;
         int prevChannel = -1;
-        for (const Note &note : track->getNotes()) {
-            // No cold-start chase: notes already past at play start are skipped.
-            if (note.getStartTime() < startTimeMs) continue;
-            if (note.getDuration() <= 0.0) continue;
+        for (int noteIndex = 0; noteIndex < midiNotes.size(); ++noteIndex) {
+            const Note &note = *midiNotes[noteIndex];
+            const Note *nextNote = (noteIndex + 1 < midiNotes.size())
+                ? midiNotes[noteIndex + 1] : nullptr;
+            const bool legatoToNext = nextNote
+                && nextNote->isLegato()
+                && nextNote->getVariationIndex() == note.getVariationIndex()
+                && Track::legatoConnects(note, *nextNote);
 
             SounitGraph *graph = track->getGraphForVariation(note.getVariationIndex());
             if (!graph || !graph->hasMidiOut()) continue;
@@ -1761,18 +1785,31 @@ void AudioEngine::bakeMidiEvents(const QList<Track*> &tracks, double startTimeMs
             // The neutral is per-row data (row.<name>.neutral) - the patch's
             // DEPTH + MODE decide where "off" lives, not Kala.
             QStringList endResets;
-            for (const Vl70mRows::Row &row : Vl70mRows::catalog()) {
-                if (row.kind == Vl70mRows::Kind::Volume) continue;
-                if (!Vl70mRows::isActive(mc, row) || !Vl70mRows::resetAtNoteEnd(mc, row)) continue;
-                const int neutral = Vl70mRows::neutral(mc, row);
-                const QString key = QStringLiteral("ch%1.%2").arg(channel).arg(row.name);
-                if (lastSentBake.value(key, neutral) != neutral) {
-                    emitRowValue(row, neutral, endMs);
-                    lastSentBake[key] = neutral;
-                    endResets.append(QStringLiteral("%1->%2").arg(row.name).arg(neutral));
+            if (legatoToNext) {
+                // Legato continuation, mirroring the WX5: the next note's
+                // note-on goes out first (at its start, while this note is
+                // still sounding), then this note's off a few ms later.
+                // Omitting the superseded note-off entirely left the module
+                // with no release for it and added artifacts on replay. Row
+                // end-resets are still suppressed - they would reset the new
+                // note's controllers at the boundary.
+                const double offMs = qMax(endMs, nextNote->getStartTime()) + 5.0;
+                baked.push_back({offMs, {stOff, static_cast<unsigned char>(noteNum), 0}});
+                endResets.append(QStringLiteral("legato->next (off +5 ms, no resets)"));
+            } else {
+                for (const Vl70mRows::Row &row : Vl70mRows::catalog()) {
+                    if (row.kind == Vl70mRows::Kind::Volume) continue;
+                    if (!Vl70mRows::isActive(mc, row) || !Vl70mRows::resetAtNoteEnd(mc, row)) continue;
+                    const int neutral = Vl70mRows::neutral(mc, row);
+                    const QString key = QStringLiteral("ch%1.%2").arg(channel).arg(row.name);
+                    if (lastSentBake.value(key, neutral) != neutral) {
+                        emitRowValue(row, neutral, endMs);
+                        lastSentBake[key] = neutral;
+                        endResets.append(QStringLiteral("%1->%2").arg(row.name).arg(neutral));
+                    }
                 }
+                baked.push_back({endMs, {stOff, static_cast<unsigned char>(noteNum), 0}});
             }
-            baked.push_back({endMs, {stOff, static_cast<unsigned char>(noteNum), 0}});
             if (endMs > outEndMs) outEndMs = endMs;
 
             qDebug() << "AudioEngine: MIDI note" << note.getId()

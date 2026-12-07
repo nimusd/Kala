@@ -453,3 +453,72 @@ children, a "Bake VL70-m Track" entry under Dialogs, and a
 container-to-file map entry so the container's help button lands there.
 settings.html gained a MIDI Setup section; dialogs.html gained a Bake
 dialog section + access-summary row.
+
+Two module tools added 2026-12-07, both in the VL70-m Out inspector:
+
+**Scale Tuning** (Module Tuning → Scale Tuning…) — ports the
+minimum-black-key "C versions" of matricks (TuningScales.cs) to Kala's
+own 58-scale library. `vl70mtuningdialog` runs the mode-rotation ×
+n-key-subset search (fewest black keys, original mode on ties, then
+worst/total bend; all offsets inside ±64¢), shows the key map, and sends
+the 12 `SCALE TUNING` parameters (address `08 00 41..4C`, value
+`0x40+cents`) 50 ms apart on the configured output. Selection is not
+stored or resent. The list is a key map: degree i is played on the i-th
+key of the map (e.g. Hijaz JI = C C♯ E F G G♯ B), and unused keys stay
+12-ET — playing a plain C scale on a 5-limit tuning therefore sounds
+near-ET. Equal Temperament is the reset. Kala's playback bends against
+12-ET, so non-ET tuning stacks with it; reset before playing a score.
+
+**Record MIDI** (Record Performance → Record MIDI…) — the inverse of the
+bake, capturing the module's MIDI output as notes:
+`midiinput` (RtMidiIn, timestamps on a monotonic clock),
+`vl70mrecorddialog` (take dialog, transport integration, target mute,
+loop guard, one undoable `AddNotesCommand`), `vl70mtakeconverter`
+(pure conversion). Settings → MIDI Setup gained an Input device.
+Conversion: note on/off pairs (mono: a new note-on closes the previous;
+note-offs matched by note number so the WX5's late previous-note off
+cannot truncate a legato note), key pitch mapped by a selectable
+<em>Pitch mapping</em>, three modes: the default is **white-key degrees**
+— C→degree 1, D→2, E→3, F→4, G→5, A→6, B→7, with the project scale
+supplying the exact pitches in the played key's octave (black keys snap
+to the nearest project-scale degree). This is the WX5 "C version" rule
+Nimus asked for after the first clean legato take: project-JI snapping
+collapsed B/C and E/F pairs into the same degrees, so every played note
+became a degree name. The alternatives are a **Scale Tuning entry's key
+map** (key 12-ET pitch + degree offset, so the JI/maqam cents are
+reconstructed; unused keys stay 12-ET — use this for the
+third-dropdown black-key playing) and a **project-scale snap**. The
+tuning algorithm now lives in `vl70mtuning.h/.cpp`, shared by both
+dialogs; Scale Tuning saves the last sent entry (scaleId + modeStart) in
+QSettings and every entry is available in the recorder's combo. Bend is
+rebased onto the mapped pitch as a pitch curve. **CC2 (WX5 breath)
+becomes the note's dynamics curve** — breath is the amplitude source on
+this performance; CC7 is only a fallback when a note has no breath
+data, velocity last. The breath row still gets its CC2 named curve, so
+playback streams the real breath; turn the volume (CC7) row OFF for
+breath-driven patches or amplitude doubles (confirmed on hardware).
+Other active CC rows → named expressive curves; NRPN rows skipped.
+`playbackStopped()` was added to ScoreCanvasWindow;
+`getPlaybackStartPosition()` exposes the anchor. The take is one undo
+step; no count-in or auto-quantize.
+
+Legato handling (added same day after the first hardware take): the WX5
+sends the previous note's off AFTER the new note-on. The converter
+matches note-offs by note number (a stale off no longer truncates the
+new note) and marks a note that begins while the previous is held as
+`Note::legato`. `Track::legatoConnects` is now public and shared; the
+VL70-m bake iterates a start-time-ordered MIDI note list and, when the
+next note is a legato continuation, suppresses end-row resets and
+delays the current note-off by 5 ms. The next note-on goes out first,
+then the old note-off — exactly the WX5 ordering, so the module legatos
+without re-attack (omitting the old off entirely was tried first and
+left artifacts). A real note-off before the next note-on records a
+detached (re-attacked) note. `linkedAsLegato` is deliberately NOT set
+(that flag is the UI Link-as-Legato group marker; `legato` is the
+articulation the renderer/bake obey).
+
+**Hardware test 2026-12-07 (Nimus):** the whole loop works — tune the
+module, record a WX5 legato phrase with breath→dynamics and white-key
+degree pitch mapping, then play it back through a sounit. Verdict: "All
+working now... it worked wonderfully!" Future interest (not planned):
+real-time playing through Kala.

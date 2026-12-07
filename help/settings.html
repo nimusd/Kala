@@ -377,8 +377,8 @@
 </table>
 
 <h2 id="midi-setup">MIDI Setup</h2>
-<p>The <strong>MIDI Setup</strong> category configures MIDI output for
-external hardware (currently the Yamaha VL70-m). See
+<p>The <strong>MIDI Setup</strong> category configures MIDI input and
+output for external hardware (currently the Yamaha VL70-m). See
 <a href="vl70m-midi.html">VL70-m MIDI Output</a> for the full
 integration.</p>
 <ul>
@@ -386,6 +386,10 @@ integration.</p>
 connected to. The selection is persisted via QSettings and remembered
 between sessions. <strong>Refresh</strong> re-scans for devices plugged
 in after the tab was opened.</li>
+<li><strong>Input device</strong> — the MIDI port Kala records from
+(<strong>Record MIDI…</strong> in the VL70-m container inspector reads
+the module's MIDI OUT or the controller's output here). Persisted the
+same way; <strong>Refresh</strong> re-scans.</li>
 <li><strong>Send test note</strong> — fires a short hello note
 (breath CC2 + Note On A4) through the configured port to verify the
 wiring. The same check is available as the <strong>MIDI test</strong>

@@ -182,6 +182,8 @@ void HelpDialog::buildTableOfContents()
     addChild(vl70m, "What It Is", "vl70m-midi.html", "what-it-is");
     addChild(vl70m, "Setup", "vl70m-midi.html", "setup");
     addChild(vl70m, "The VL70-m Out Container", "vl70m-midi.html", "the-container");
+    addChild(vl70m, "Scale Tuning", "vl70m-midi.html", "scale-tuning");
+    addChild(vl70m, "Recording MIDI", "vl70m-midi.html", "recording-midi");
     addChild(vl70m, "Parameter Rows", "vl70m-midi.html", "parameter-rows");
     addChild(vl70m, "Curves", "vl70m-midi.html", "curves");
     addChild(vl70m, "Modifier Connections", "vl70m-midi.html", "modifier-connections");

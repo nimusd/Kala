@@ -32,6 +32,25 @@ private:
 };
 
 // ============================================================================
+// Add Notes Command (batch append - one MIDI recording take)
+// ============================================================================
+class AddNotesCommand : public QUndoCommand
+{
+public:
+    AddNotesCommand(Phrase *phrase, const QVector<Note> &notes,
+                    ScoreCanvas *canvas, QUndoCommand *parent = nullptr);
+
+    void undo() override;
+    void redo() override;
+
+private:
+    Phrase *m_phrase;
+    QVector<Note> m_notes;
+    ScoreCanvas *m_canvas;
+    QVector<int> m_indices;
+};
+
+// ============================================================================
 // Delete Note Command
 // ============================================================================
 class DeleteNoteCommand : public QUndoCommand

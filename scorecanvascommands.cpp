@@ -38,6 +38,51 @@ void AddNoteCommand::redo()
 }
 
 // ============================================================================
+// Add Notes Command (batch append - one MIDI recording take)
+// ============================================================================
+
+AddNotesCommand::AddNotesCommand(Phrase *phrase, const QVector<Note> &notes,
+                                 ScoreCanvas *canvas, QUndoCommand *parent)
+    : QUndoCommand(parent)
+    , m_phrase(phrase)
+    , m_notes(notes)
+    , m_canvas(canvas)
+{
+    setText(QString("Add %1 Recorded Note%2")
+                .arg(notes.size())
+                .arg(notes.size() == 1 ? "" : "s"));
+}
+
+void AddNotesCommand::undo()
+{
+    if (!m_phrase) return;
+    QVector<Note> &notes = m_phrase->getNotes();
+    // Remove in reverse so earlier indices stay valid.
+    for (int i = m_indices.size() - 1; i >= 0; --i) {
+        const int index = m_indices[i];
+        if (index >= 0 && index < notes.size())
+            notes.removeAt(index);
+    }
+    m_indices.clear();
+    m_phrase->updateBounds();
+    m_phrase->markDirty();
+    m_canvas->update();
+    qDebug() << "Undo: Recorded notes removed";
+}
+
+void AddNotesCommand::redo()
+{
+    if (!m_phrase) return;
+    m_indices.clear();
+    for (const Note &note : m_notes) {
+        m_indices.append(m_phrase->getNotes().size());
+        m_phrase->addNote(note);
+    }
+    m_canvas->update();
+    qDebug() << "Redo: Recorded notes added:" << m_notes.size();
+}
+
+// ============================================================================
 // Delete Note Command
 // ============================================================================
 

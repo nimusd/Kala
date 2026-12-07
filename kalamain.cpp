@@ -30,6 +30,9 @@
 #include "exportaudiodialog.h"
 #include "containersettings.h"
 #include "midioutput.h"
+#include "midiinput.h"
+#include "vl70mtuningdialog.h"
+#include "vl70mrecorddialog.h"
 #include "wavetablesynth.h"
 #include "vibratoeditordialog.h"
 #include "helpdialog.h"
@@ -48,6 +51,7 @@
 #include <QSlider>
 #include <QDial>
 #include <QToolButton>
+#include <QPushButton>
 #include <QSpinBox>
 #include <QDoubleSpinBox>
 #include <QCheckBox>
@@ -3588,6 +3592,36 @@ void KalaMain::populateVl70mInspector()
     updateLayout->addWidget(spinUpdate);
     updateLayout->addStretch();
     formLayout->addRow("MIDI Update Interval:", updateLayout);
+
+    // Scale tuning: the module's own 12-key SCALE TUNING parameters
+    // (minimum-black-key C versions, ported from matricks). The dialog sends
+    // the tuning when a scale is selected; nothing is stored in the sounit.
+    QPushButton *tuningButton = new QPushButton("Scale Tuning…");
+    tuningButton->setToolTip("Tune the module's 12 keys to a scale — the fewest "
+                             "black keys that keep every degree in tune");
+    connect(tuningButton, &QPushButton::clicked, this, [this]() {
+        Vl70mTuningDialog dialog(this);
+        dialog.exec();
+    });
+    formLayout->addRow("Module Tuning:", tuningButton);
+
+    // MIDI recording: capture the module's MIDI output while the transport
+    // runs. Notes and controller curves land on the track that owns this
+    // container, at the active variation.
+    QPushButton *recordButton = new QPushButton("Record MIDI…");
+    recordButton->setToolTip("Capture the module's MIDI output while the transport "
+                             "plays — notes, pitch bend, and active-row CCs land on "
+                             "the target track as one undoable take");
+    connect(recordButton, &QPushButton::clicked, this, [this]() {
+        int trackIdx = currentEditingTrack;
+        if (trackIdx < 0 && scoreCanvasWindow && scoreCanvasWindow->getScoreCanvas())
+            trackIdx = scoreCanvasWindow->getScoreCanvas()->getActiveTrack();
+        Track *target = trackManager ? trackManager->getTrack(trackIdx) : nullptr;
+        Vl70mRecordDialog dialog(scoreCanvasWindow, target, trackIdx,
+                                 currentContainer, this);
+        dialog.exec();
+    });
+    formLayout->addRow("Record Performance:", recordButton);
 
     // Parameter rows (rows architecture): the patch on the module owns the CC
     // assignments; each row declares which parameter Kala drives, on which
@@ -8618,6 +8652,42 @@ void KalaMain::populateSettingsTab()
     midiDeviceRowLayout->addWidget(midiDeviceCombo, 1);
     midiDeviceRowLayout->addWidget(midiRefreshBtn);
     midiLayout->addRow("Output device:", midiDeviceRow);
+
+    // Input device selector (VL70-m MIDI recording)
+    QComboBox *midiInputCombo = new QComboBox();
+    midiInputCombo->setMinimumWidth(260);
+    QPushButton *midiInputRefreshBtn = new QPushButton("Refresh");
+    midiInputRefreshBtn->setFixedWidth(80);
+    QWidget *midiInputRow = new QWidget();
+    QHBoxLayout *midiInputRowLayout = new QHBoxLayout(midiInputRow);
+    midiInputRowLayout->setContentsMargins(0, 0, 0, 0);
+    midiInputRowLayout->setSpacing(6);
+    midiInputRowLayout->addWidget(midiInputCombo, 1);
+    midiInputRowLayout->addWidget(midiInputRefreshBtn);
+    midiLayout->addRow("Input device:", midiInputRow);
+
+    auto repopulateMidiInputs = [midiInputCombo]() {
+        const QString current = midiInputCombo->currentText();
+        midiInputCombo->clear();
+        const QStringList ports = MidiInput::availablePorts();
+        if (ports.isEmpty()) {
+            midiInputCombo->addItem("No MIDI input devices found", false);
+            return;
+        }
+        for (const QString &port : ports)
+            midiInputCombo->addItem(port, true);
+        int idx = midiInputCombo->findText(current);
+        if (idx < 0) idx = midiInputCombo->findText(MidiInput::configuredDevice());
+        if (idx < 0) idx = 0;
+        midiInputCombo->setCurrentIndex(idx);
+    };
+    repopulateMidiInputs();
+    connect(midiInputRefreshBtn, &QPushButton::clicked, this, repopulateMidiInputs);
+    connect(midiInputCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [midiInputCombo]() {
+        if (midiInputCombo->currentData().toBool())  // ignore the placeholder item
+            MidiInput::setConfiguredDevice(midiInputCombo->currentText());
+    });
 
     auto repopulateMidiDevices = [midiDeviceCombo]() {
         const QString current = midiDeviceCombo->currentText();

@@ -99,9 +99,12 @@ work, at the same cost as an audio pre-render.</p>
 <tr><td>MIDI Update Interval</td><td>1–100 ms</td><td>10 ms</td><td>The stream grid for volume (CC7) and pitch bend</td></tr>
 </tbody>
 </table>
-<p>Below these sits the <strong>Parameter Rows</strong> list (one row per
-touchable parameter) and a fixed note: <em>Max polyphony: 1
-(monophonic)</em>.</p>
+<p>Below these sit the <strong>Module Tuning → Scale Tuning…</strong> and
+<strong>Record Performance → Record MIDI…</strong> buttons (see
+<a href="#scale-tuning">Scale Tuning</a> and
+<a href="#recording-midi">Recording MIDI</a>), then the
+<strong>Parameter Rows</strong> list (one row per touchable parameter)
+and a fixed note: <em>Max polyphony: 1 (monophonic)</em>.</p>
 <p><strong>Pitch Bend Range</strong> sets the assumed bend sensitivity,
 but Kala does not rely on the static value: per note, a two-pass bake
 measures the note's real pitch excursion over its emission grid and
@@ -110,6 +113,149 @@ so wide glides stay continuous without re-triggering notes. The MIDI
 note number is fixed per note from its start pitch; everything else
 rides the bend wheel. Notes whose excursion exceeds 24 semitones log a
 warning and the bend clips.</p>
+
+<h2 id="scale-tuning">Scale Tuning (Module Keys)</h2>
+<p>The <strong>Module Tuning → Scale Tuning…</strong> button in the
+VL70-m Out inspector opens a dialog that retunes the module's own 12
+keys. It is the minimum-black-key "C versions" of the companion
+<em>matricks</em> app, working from Kala's scale library: pick a scale
+and Kala sends the module's 12 <code>SCALE TUNING</code> parameters on
+the configured MIDI output.</p>
+<h3 id="what-is-sent">What is sent</h3>
+<p>Each key is one VL70-m system parameter change:</p>
+<pre><code>F0 43 10 57 08 00 &lt;key&gt; &lt;value&gt; F7</code></pre>
+<ul>
+<li><code>key</code> = <code>0x41</code> (C) through
+<code>0x4C</code> (B).</li>
+<li><code>value</code> = <code>0x40 + cents</code>. The module
+accepts −64…+63 cents per key; <code>0x40</code> is 12-ET.</li>
+</ul>
+<p>The 12 messages go out 50 ms apart when a scale is selected.
+Closing the dialog mid-send finishes the remaining messages, so the
+module is never left half-tuned. Nothing is saved in the sounit: the
+tuning lives in the module until another scale is sent or it is
+powered off. The selection is remembered in Settings, though — every
+scale sent here appears in the MIDI recorder's <em>Pitch mapping</em>
+list (which defaults to white-key degrees: C=1, D=2, …).</p>
+<h3 id="what-the-list-is">What the list is</h3>
+<p>One entry per scale in Kala's scale library. For each scale the
+dialog searches every mode rotation × every n-key subset of the 12
+chromatic keys, with degree 1 fixed on C. Candidates must keep every
+degree inside the module's ±64¢ window; among those, it picks the
+mapping with the fewest black keys, keeps the original mode on ties,
+then minimizes the worst bend and the total bend. Keys not in the
+mapping stay at 12-ET. <strong>Equal Temperament</strong> sends
+<code>0x40</code> to every key — it is the reset.</p>
+<h3 id="playing-the-tuned-keys">Playing the tuned keys</h3>
+<p>The list is a <strong>key map</strong>, not a retuning of the white
+keys: degree <em>i</em> is played on the <em>i</em>-th key named in
+the dialog's map line. Play those keys, not a plain C scale.</p>
+<p>Example — <strong>Maqam Hijaz (5-Limit JI)</strong>:</p>
+<pre><code>degree 1..7 → C  C♯  E  F  G  G♯  B</code></pre>
+<p>Playing the white-key C scale C D E F G A B on this tuning sounds
+essentially like ET: D and A are unused keys and stay at 12-ET, and
+the tuned degrees differ from ET by only ±14¢ (the 5-limit ratios are
+close to 12-TET). The Hijaz character lives in the mapped keys — play
+C C♯ E F G G♯ B, where C♯→E is the characteristic ~275¢ augmented
+second.</p>
+<p>The dialog shows the map and a per-degree table (key, degree,
+ratio, cents, wanted and sent offset), so the keys to play are always
+on screen. The status line reports the 12 messages and any port
+error.</p>
+<h3 id="scale-tuning-and-kala-playback">Scale tuning and Kala playback</h3>
+<p>Use this when playing the module directly or from an external
+sequencer. <strong>Select Equal Temperament before letting Kala play a
+score through the module.</strong> Kala's MIDI output drives pitch as
+bend computed against 12-ET; a non-ET module tuning stacks with that
+bend and detunes the playback. Kala's score output already handles
+microtones itself — the scale-tuning dialog is a module-key feature,
+not part of Kala's own pitch pipeline.</p>
+
+<h2 id="recording-midi">Recording MIDI from the Module</h2>
+<p><strong>Record Performance → Record MIDI…</strong> in the VL70-m Out
+inspector captures the module's MIDI output while the composition runs
+and turns the take into Kala notes on the target track — the reverse of
+the bake: instead of recording the module's audio, it records the
+performance so it can be edited, replayed, and baked later.</p>
+<h3 id="before-you-record">Before you record</h3>
+<ul>
+<li><strong>Input device</strong> — choose the MIDI input the module's
+MIDI OUT (or the controller) is connected to in Settings → MIDI Setup
+(see <a href="settings.html#midi-setup">Settings</a>). <strong>Refresh</strong>
+after plugging it in.</li>
+<li><strong>Freeze the other VL70-m tracks.</strong> Live MIDI from
+other tracks can echo through the module and be captured. Baked or
+frozen tracks send no MIDI.</li>
+<li><strong>Turn the loop off.</strong> A looping transport cannot be
+captured as one take.</li>
+</ul>
+<h3 id="the-take">The take</h3>
+<ol>
+<li>Click <strong>Record MIDI…</strong> in the container inspector.</li>
+<li>Pick the input device and the bend range the controller uses
+(defaults to the container's Pitch Bend Range).</li>
+<li><strong>Start recording</strong> — the transport starts at the play
+anchor; play the module. The target track is muted for the take so its
+notes stay off the monophonic module (uncheck to hear it while you
+play).</li>
+<li><strong>Stop</strong>, or the transport reaching the end, finishes
+the take. It lands on the target track at the active variation as one
+undo step.</li>
+</ol>
+<h3 id="what-is-converted">What is converted</h3>
+<ul>
+<li><strong>Notes</strong> — note on/off pairs with velocity. The module
+is monophonic, so a new note-on closes the previous note at that
+instant; a note still held at Stop ends there. WX5 legato often sends
+the previous note's note-off <em>after</em> the new note-on — note-offs
+are matched by note number, so the stale one cannot truncate the new
+note.</li>
+<li><strong>Pitch mapping</strong> — the <em>Pitch mapping</em> combo
+selects how a played key becomes a Kala pitch:
+<ul>
+<li><strong>White-key degrees (default)</strong> — C→degree 1,
+D→degree 2, E→degree 3, F→degree 4, G→degree 5, A→degree 6, B→degree 7;
+the project scale supplies the exact pitches, in the octave of the
+played key. Black keys snap to the nearest project-scale degree. This
+is the WX5 "C version" playing rule.</li>
+<li><strong>A Scale Tuning entry</strong> — each key is converted
+through that entry's key map to the pitch the module actually sounded
+(the key's 12-ET pitch plus the degree's tuning offset); keys not in the
+map stay at 12-ET, as on the module. Use this when you play the
+third-dropdown black-key maps.</li>
+<li><strong>Project scale (snap to Kala)</strong> — snaps each key to the
+project scale's nearest degree.</li>
+</ul>
+For matching degree lines, set the project scale to the scale you are
+playing — the dialog says so when a tuning entry differs.</li>
+<li><strong>Pitch bend</strong> — becomes a pitch curve rebased onto the
+snapped pitch, so glides and vibrato survive as relative motion.</li>
+<li><strong>Legato</strong> — a note-on that arrives while the previous
+note is still sounding is the WX5's slur. That note is marked
+<em>legato</em>, and the VL70-m bake keeps the module sounding across
+the boundary: no note-off and no row reset, with the next note-on
+arriving while the old note is still held — the same ordering the WX5
+sends, so the transition plays without a re-attack. A real note-off
+before the next note-on records a detached (re-attacked) note.</li>
+<li><strong>Breath → dynamics</strong> — CC2 (the WX5's breath
+controller) becomes the note's dynamics curve, because breath is what
+controls amplitude on a wind performance. CC7 is only a fallback for
+notes with no breath data, then velocity. The breath row still gets its
+CC2 curve too, so playback streams the actual breath as well. For a
+breath-driven patch, turn the <strong>volume (CC7) row off</strong> so
+CC2 alone controls loudness — otherwise CC7 follows the same breath
+shape too and the amplitude response can double.</li>
+<li><strong>Other CCs</strong> — every incoming CC matching an active CC
+row becomes its named expressive curve (CC11 → <code>expression</code>,
+element rows by name). Values are stored 0–1 and the bake maps them back
+to CC 0–127. NRPN rows cannot be captured from a controller's CC stream
+and are skipped. Each row's CC number is editable in the inspector, so
+map the controller's CCs to the rows you want.</li>
+</ul>
+<p>The status line reports how many notes and which curves were
+captured; the whole take is one undo step. There is no count-in or
+auto-quantize — the notes land where you played them, and the usual
+note-editing tools can quantize or adjust them afterward.</p>
 
 <h2 id="parameter-rows">Parameter Rows</h2>
 <p>Each row is the contract for one parameter: which CC it streams on
