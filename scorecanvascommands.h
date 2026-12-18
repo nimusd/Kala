@@ -14,6 +14,21 @@
 #include "tempotimesignature.h"
 
 // ============================================================================
+// Legato phrase curve state (for dynamics commands)
+// ============================================================================
+// The renderer and canvas play ONE phrase-wide legato curve for a legato
+// chain. When that curve is stored (recorded takes materialize it, Apply
+// Legato Curve stores it), a member's own dynamics curve is dormant - so a
+// dynamics command that only edits per-note curves changes nothing for the
+// chain. This snapshots a chain's stored phrase curve(s) so those commands
+// can mirror the edit into the phrase curve (and undo it).
+struct LegatoPhraseCurveState {
+    QVector<int> members;                            // all chain members, start order
+    QVector<Curve> oldCurves;                        // per member (empty = no stored curve)
+    QVector<QVector<EnvelopePoint>> oldControlPoints; // per member ("Legato" editor shape)
+};
+
+// ============================================================================
 // Add Note Command
 // ============================================================================
 class AddNoteCommand : public QUndoCommand
@@ -259,6 +274,7 @@ private:
     bool m_perNote;   // true: curve applied per-note; false: across whole selection
     QVector<Curve> m_oldDynamicsCurves;  // For undo
     QVector<QVector<EnvelopePoint>> m_oldEnvelopeControlPoints;  // For undo
+    QVector<LegatoPhraseCurveState> m_legatoStates;  // Stored phrase curves touched
     ScoreCanvas *m_canvas;
 };
 
@@ -853,6 +869,7 @@ private:
     QVector<int>    m_noteIndices;
     double          m_factor;
     QVector<Curve>  m_oldCurves;   // Saved on first redo for undo
+    QVector<LegatoPhraseCurveState> m_legatoStates;  // Stored phrase curves touched
     bool            m_firstTime;
     ScoreCanvas    *m_canvas;
 };
@@ -880,6 +897,7 @@ private:
     QVector<int>    m_noteIndices;
     QVector<double> m_newDynamics;
     QVector<Curve>  m_oldCurves;   // Saved on first redo for undo
+    QVector<LegatoPhraseCurveState> m_legatoStates;  // Stored phrase curves touched
     bool            m_firstTime;
     ScoreCanvas    *m_canvas;
 };
@@ -1039,6 +1057,7 @@ private:
     double             m_startTime;
     double             m_endValue;
     QVector<Curve>     m_oldCurves;   // For undo
+    QVector<LegatoPhraseCurveState> m_legatoStates;  // Stored phrase curves touched
     ScoreCanvas       *m_canvas;
 };
 
@@ -1149,6 +1168,7 @@ private:
     double  m_weight;
     bool    m_isDynamics;
     QVector<PriorState> m_priorStates;
+    QVector<LegatoPhraseCurveState> m_legatoStates;  // Stored phrase curves touched
     bool    m_firstTime;
     ScoreCanvas *m_canvas;
 };

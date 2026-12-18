@@ -11,12 +11,16 @@
 
 class QComboBox;
 class QSpinBox;
+class QDoubleSpinBox;
 class QLabel;
 class QCheckBox;
 class QPushButton;
+class QTimer;
 class ScoreCanvasWindow;
 class Track;
 class Container;
+class AudioEngine;
+class SounitGraph;
 
 /**
  * Record VL70-m MIDI: captures the module's MIDI output while the transport
@@ -54,12 +58,24 @@ private slots:
     void onPlaybackStarted();
     void onPlaybackStopped();
     void refreshInputPorts();
+    void onMonitorToggled(bool checked);
+    void onMonitorSourceChanged();
+    void onDeviceChanged();
 
 private:
     void finalizeTake();
     void restoreTargetState();
     void setRecordingUi(bool recording);
     void updatePitchNote();
+
+    // Live monitor (hear incoming MIDI through Kala's sine / a sounit)
+    bool startMonitor();
+    void stopMonitor();
+    void applyMonitorSource(AudioEngine *engine);
+    void updateLivePitchTable(bool force = false);
+    void updateMonitorNote();
+    SounitGraph *monitorGraphTemplate(AudioEngine *engine);
+    int monitorVariation() const;
 
     ScoreCanvasWindow *m_scoreWindow = nullptr;
     Track *m_targetTrack = nullptr;
@@ -74,6 +90,13 @@ private:
     QLabel *m_targetLabel = nullptr;
     QLabel *m_status = nullptr;
     QCheckBox *m_muteBox = nullptr;
+    QCheckBox *m_monitorBox = nullptr;
+    QComboBox *m_monitorSourceCombo = nullptr;
+    QDoubleSpinBox *m_breathSensSpin = nullptr;
+    QLabel *m_monitorNote = nullptr;
+    QTimer *m_liveTimer = nullptr;
+    QString m_liveScaleKey;
+    bool m_monitorGraphUsable = false;
     QPushButton *m_startBtn = nullptr;
     QPushButton *m_stopBtn = nullptr;
 

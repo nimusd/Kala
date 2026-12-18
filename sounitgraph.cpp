@@ -1222,6 +1222,42 @@ double SounitGraph::generateSample(double pitch, double noteProgress, bool isLeg
         m_lastNormalDynamics = currentDynamics;  // Snapshot dynamics before tail mode begins
     }
 
+    return generateSampleImpl(pitch, noteProgress);
+}
+
+double SounitGraph::generateSampleLive(double pitch, double noteProgress, bool isLegato,
+                                       bool tailMode, double currentDynamics)
+{
+    if (!hasValidSignalOutput && !m_midiContainer) {
+        return 0.0;
+    }
+
+    if (m_needsIRPreroll && !tailMode) {
+        m_needsIRPreroll = false;
+        runIRPreroll(pitch);
+    }
+
+    m_currentIsLegato = isLegato;
+    m_tailMode = tailMode;
+    m_currentDynamics = currentDynamics;
+    if (!m_liveCurvesInit) {
+        m_scoreCurveNames.clear();
+        m_scoreCurveNames.append(QStringLiteral("Dynamics"));
+        m_scoreCurveValues.clear();
+        m_scoreCurveValues.append(currentDynamics);
+        m_liveCurvesInit = true;
+    } else {
+        m_scoreCurveValues[0] = currentDynamics;
+    }
+    if (!tailMode) {
+        m_lastNormalDynamics = currentDynamics;
+    }
+
+    return generateSampleImpl(pitch, noteProgress);
+}
+
+double SounitGraph::generateSampleImpl(double pitch, double noteProgress)
+{
     // Execute containers in order
     for (Container *container : executionOrder) {
         if (processors.contains(container)) {

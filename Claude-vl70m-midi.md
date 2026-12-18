@@ -522,3 +522,87 @@ module, record a WX5 legato phrase with breath→dynamics and white-key
 degree pitch mapping, then play it back through a sounit. Verdict: "All
 working now... it worked wonderfully!" Future interest (not planned):
 real-time playing through Kala.
+
+**Live monitor 2026-12-17 (built, not yet hardware-tested):** while
+recording through the VL70-m, Nimus could not hear the tuning Kala will
+actually record because the module's fingering/key-map sound differs from
+the recorder's pitch mapping. Added live monitoring in the Record VL70-m
+MIDI dialog ("Hear live through Kala while you play" + Monitor voice):
+- `AudioEngine` live voices in the audio callback: a pure-sine reference
+  (default; pitch follows the same Pitch mapping/Bend range as the take,
+  breath CC2 drives volume with velocity/CC7 fallbacks) or the target
+  track's sounit (2 pre-cloned `SounitGraph` voices via
+  `SounitGraph::clone()`, swapped under `m_liveMutex`; legato note-on
+  reuses the held voice with `reset(true)`; virtual progress holds at 0.5,
+  ramps 0→0.5 in 120 ms and 0.5→1 in 150 ms on note-off, then tailMode if
+  the graph has a tail). `generateSampleLive()` is a no-score-curve variant
+  of `generateSample()` (Dynamics only, stored in place — no per-sample
+  container copy in the callback).
+- MIDI events flow from the RtMidi callback straight into a lock-free SPSC
+  ring (`AudioEngine::pushLiveMidiEvent`) — no UI-thread hop. The dialog
+  builds a 128-entry pitch table (same mapPitch logic as the take:
+  white-key degrees / tuning entry / project-scale snap, quiet snap helper
+  avoids the per-call logging) and refreshes it on a 40 ms timer as the
+  transport crosses scale changes.
+- Dialog: monitor works before and during a take; `MidiInputRecorder`
+  gained `setEventSink` (callback-thread live feed) and `setCapturing`
+  (monitor-only listening stores no events; capture toggles only for the
+  take). Monitor keeps the port open across takes; unchecking/closing
+  releases the engine voices and the port.
+- Scope caveat: live graphs assume containers aren't edited while
+  monitoring; no voice meter/polyphony/stealing UI yet. Sine is the
+  tuning-check path; sounit monitoring is best-effort for simple graphs
+  (progress-driven model envelopes are approximated by the virtual
+  progress ramp).
+- **Breath response fix (2026-12-17, after first WX5 test):** Nimus heard
+  soft playing as near-silent/uniform and attacks as sudden pops. Fixes:
+  dynamics/bend now track continuously even while no voice sounds (a soft
+  note no longer starts from the previous note's stale level), breath
+  CC2 (and CC7 fallback) goes through a sqrt perceptual curve (low breath
+  lifted; full-breath peak unchanged), velocity fallback floor removed,
+  dynamics smoothing asymmetric 20 ms rise / 40 ms fall, sine gate 10 ms
+  attack / 30 ms release, graph-voice virtual progress attack 120 → 350
+  ms (less abrupt model envelopes).
+- **Note start fix 2026-12-17 (round 2, Nimus: "don't use note-on to start
+  the note — breath starts it, note-on only sets the pitch"):** note-on no
+  longer produces any sound by itself; velocity fallback removed entirely
+  (target is breath CC2 or CC7, else silence). Each voice has its own
+  breath level `dyn`, reset to 0 on a fresh note-on and following the
+  breath curve (35 ms attack smoothing) — so a fresh note swells in from
+  zero with breath instead of jumping to the current breath level; legato
+  reuses the held voice and keeps its level. Globally tracked dynamics
+  removed (per-voice), only bend keeps tracking while idle.
+- **Breath sensitivity + sustain fix (2026-12-17, round 3, Nimus: "not
+  sensitive enough — need a lot of breath to generate a note, and it cuts
+  off before my softer breath sustain"):** dialog gained a **Breath
+  sensitivity** spinbox (0.25–4.0, default 1.5, persisted as
+  `vl70m/monitorBreathSensitivity`); live breath curve is
+  `breathNorm ^ (0.5 / sensitivity)` (0.5 = linear, 1.0 = old sqrt, higher
+  = soft breath louder; full-breath peak unchanged). Note-off no longer
+  cuts a sounding note while breath is still above a floor (CC2 ≈ 1):
+  `kLiveBreathFloor` — the controller's own note-off threshold sits above
+  a soft sustain, so the breath reaching rest now ends the note (CC2
+  handler releases all held voices at/below the floor). Note-off still
+  releases immediately when no breath has been seen or breath is at rest.
+- **Sensitivity scale + recorded legato curves (2026-12-17, round 4):**
+  Nimus needed the minimum sensitivity (0.25 = squared curve) — the scale
+  was recalibrated so exponent = 1/sensitivity (0.5 = squared, 1.0 =
+  linear, 2.0 = sqrt, 4.0 = fourth root; range still 0.25–4.0, so room
+  below 0.5 now exists). Saved QSettings values are doubled once
+  (`vl70m/monitorBreathSensitivityV2` marker); dialog default 1.0.
+  **Take legato curves:** right after recording, the WX5 take forms legato
+  chains and the canvas/renderer use the derived `defaultLegatoCurve`
+  (members sampled at 25%) — the recorded breath nuances were hidden until
+  a nudge/shrink broke the links. `vl70mtakeconverter` now materializes a
+  phrase-wide legato curve from the recorded per-note dynamics curves
+  (laid end-to-end on the chain timeline) and stores it on every chain
+  member, so playback and display keep the breath exactly from the start;
+  unlink still restores per-note curves unchanged.
+- **Empty-score monitor fix (2026-12-18, Nimus: live tuning stuck at
+  the start while recording):** with an empty score `play()` returns
+  early without starting the transport, so `isTransportPlaying()` stayed
+  false and `updateLivePitchTable()` kept reading the scale at
+  `getPlaybackStartPosition()`. While recording, the pitch table now
+  follows the take's own clock (`m_transportStartMs + elapsed since
+  m_t0Ns` — the same basis `buildNotes()` maps notes on), so the monitor
+  tracks modulations whether or not the transport runs.

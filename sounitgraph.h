@@ -71,6 +71,12 @@ public:
                           const QVector<double> &scoreCurveValues,
                           const QStringList &scoreCurveNames);
 
+    // Audio-thread variant for live monitoring: no score curves (only
+    // "Dynamics" at index 0, stored in place — no per-sample container
+    // copy/allocation).
+    double generateSampleLive(double pitch, double noteProgress, bool isLegato,
+                              bool tailMode, double currentDynamics);
+
     // Post-render IR: when IR Convolution is the last container, it is applied here
     // instead of inside the graph so reverb is independent of note dynamics style.
     // irInput  = graph output * amplitude (pre-outer-currentDynamics)
@@ -93,6 +99,9 @@ public:
 
     // Check if graph is valid and can produce audio
     bool isValid() const { return hasValidSignalOutput; }
+
+    // Sample rate the processors were built at.
+    double getSampleRate() const { return sampleRate; }
 
     // Returns true if graph contains containers that produce a tail (reverb, string decay, etc.)
     bool hasTail() const;
@@ -297,6 +306,7 @@ private:
     double m_lastNormalDynamics = 1.0;   // Dynamics at the last non-tail sample (for prepareForTailMode)
     QVector<double> m_scoreCurveValues;  // All expressive curve values for current sample (index 0=dynamics, 1+=named)
     QStringList m_scoreCurveNames;       // Parallel name list (index 0 = "Dynamics", 1+ = curve names)
+    bool m_liveCurvesInit = false;       // generateSampleLive() has seeded the Dynamics-only curve
 
     // Post-render IR Convolution: when IR is the final container it is lifted out of the
     // graph and applied by processPostIR() with the pre-outer-dynamics signal as input.
@@ -319,6 +329,7 @@ private:
     void setupPostRenderIR();   // Called after createProcessors(); lifts final IR out of graph
     void executeContainer(ProcessorData &proc, double pitch, double noteProgress);
     void executeKarplusStrong(ProcessorData &proc, double pitch, double noteProgress);
+    double generateSampleImpl(double pitch, double noteProgress);
     double getInputValue(Container *container, const QString &portName, double defaultValue);
     double getOutputValue(const ProcessorData &proc, const QString &portName) const;
     void runIRPreroll(double pitch);  // Pre-renders irIn source to capture IR before note starts

@@ -7,8 +7,11 @@
 #include "container.h"
 #include "vl70mrows.h"
 #include "scale.h"
+#include "audioengine.h"
+#include "sounitgraph.h"
 #include <QComboBox>
 #include <QSpinBox>
+#include <QDoubleSpinBox>
 #include <QLabel>
 #include <QCheckBox>
 #include <QPushButton>
@@ -18,7 +21,39 @@
 #include <QHBoxLayout>
 #include <QSettings>
 #include <QSet>
+#include <QTimer>
+#include <QSignalBlocker>
 #include <QDebug>
+#include <cmath>
+
+namespace {
+
+// Same nearest-line snap as ScoreCanvas::snapToNearestScaleLineAtTime, without
+// its per-call debug logging (the live pitch table rebuilds 128 entries).
+double snapToScaleQuiet(const Scale &scale, double base, double hz)
+{
+    const int degreeCount = scale.getDegreeCount();
+    double closest = hz;
+    double minDistance = 0.0;
+    bool found = false;
+    for (int octave = 0; octave <= 9; ++octave) {
+        const double octaveBase = base * std::pow(2.0, octave);
+        for (int degree = 0; degree < degreeCount; ++degree) {
+            const double freq = octaveBase * scale.getRatio(degree);
+            if (freq < 20.0 || freq > 8000.0)
+                continue;
+            const double distance = std::abs(hz - freq);
+            if (!found || distance < minDistance) {
+                minDistance = distance;
+                closest = freq;
+                found = true;
+            }
+        }
+    }
+    return closest;
+}
+
+} // namespace
 
 Vl70mRecordDialog::Vl70mRecordDialog(ScoreCanvasWindow *scoreWindow,
                                      Track *targetTrack, int targetTrackIndex,
@@ -104,6 +139,53 @@ Vl70mRecordDialog::Vl70mRecordDialog(ScoreCanvasWindow *scoreWindow,
     m_targetLabel = new QLabel();
     m_targetLabel->setWordWrap(true);
 
+    // Live monitor: hear the incoming MIDI through Kala instead of (or
+    // beside) the module — a pure sine for checking the recorded pitch, or
+    // the target track's own audio sounit.
+    m_monitorBox = new QCheckBox("Hear live through Kala while you play");
+    m_monitorBox->setToolTip(
+        "Monitors the selected MIDI input in real time through Kala's audio "
+        "path using the same pitch mapping as the take. Works before and "
+        "during a recording.");
+    m_monitorSourceCombo = new QComboBox();
+    m_monitorSourceCombo->addItem("Pure sine (pitch reference)", 0);
+    {
+        AudioEngine *engine = scoreWindow ? scoreWindow->getAudioEngine() : nullptr;
+        m_monitorGraphUsable = (monitorGraphTemplate(engine) != nullptr);
+        if (m_monitorGraphUsable) {
+            m_monitorSourceCombo->addItem(
+                QString("Target track sounit (variation %1)").arg(monitorVariation()), 1);
+        }
+    }
+    m_monitorNote = new QLabel();
+    m_monitorNote->setWordWrap(true);
+
+    // Breath-to-volume sensitivity for the live monitor: volume scales as
+    // breath^(1/sensitivity). 0.5 = squared, 1.0 = linear, 2.0 = sqrt.
+    m_breathSensSpin = new QDoubleSpinBox();
+    m_breathSensSpin->setRange(0.25, 4.0);
+    m_breathSensSpin->setSingleStep(0.05);
+    m_breathSensSpin->setDecimals(2);
+    m_breathSensSpin->setToolTip(
+        "How strongly breath drives the monitor's volume: volume scales as "
+        "breath^(1/sensitivity). 0.5 = squared, 1.0 = linear, 2.0 = square "
+        "root, 4.0 = fourth root. Lower = needs more breath; higher = softer "
+        "breath becomes audible sooner (full-breath level stays the same).");
+    {
+        QSettings settings;
+        const QString key = "vl70m/monitorBreathSensitivity";
+        double value = settings.value(key, 1.0).toDouble();
+        if (!settings.value("vl70m/monitorBreathSensitivityV2", false).toBool()) {
+            // Scale recalibrated: the old 0.25 (squared) is now 0.5, leaving
+            // room below for an even gentler response. Double saved values once.
+            if (settings.contains(key))
+                value = qBound(0.25, value * 2.0, 4.0);
+            settings.setValue(key, value);
+            settings.setValue("vl70m/monitorBreathSensitivityV2", true);
+        }
+        m_breathSensSpin->setValue(qBound(0.25, value, 4.0));
+    }
+
     m_muteBox = new QCheckBox(
         "Mute the target track during the take (keeps its notes off the "
         "monophonic module)");
@@ -135,6 +217,10 @@ Vl70mRecordDialog::Vl70mRecordDialog(ScoreCanvasWindow *scoreWindow,
     form->addRow("Pitch mapping:", m_pitchCombo);
     form->addRow("", m_pitchNote);
     form->addRow("Target:", m_targetLabel);
+    form->addRow("Live monitor:", m_monitorBox);
+    form->addRow("Monitor voice:", m_monitorSourceCombo);
+    form->addRow("Breath sensitivity:", m_breathSensSpin);
+    form->addRow("", m_monitorNote);
 
     QHBoxLayout *takeRow = new QHBoxLayout();
     takeRow->addWidget(m_startBtn);
@@ -165,7 +251,43 @@ Vl70mRecordDialog::Vl70mRecordDialog(ScoreCanvasWindow *scoreWindow,
                 this, &Vl70mRecordDialog::onPlaybackStopped);
     }
     connect(m_pitchCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
-            this, [this]() { updatePitchNote(); });
+            this, [this]() {
+                updatePitchNote();
+                updateLivePitchTable(true);
+            });
+    connect(m_monitorBox, &QCheckBox::toggled,
+            this, &Vl70mRecordDialog::onMonitorToggled);
+    connect(m_monitorSourceCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int) { onMonitorSourceChanged(); });
+    connect(m_inputCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int) { onDeviceChanged(); });
+    connect(m_bendSpin, QOverload<int>::of(&QSpinBox::valueChanged),
+            this, [this](int value) {
+                if (AudioEngine *engine = m_scoreWindow ? m_scoreWindow->getAudioEngine() : nullptr)
+                    engine->setLiveMonitorBendRange(value);
+            });
+    connect(m_breathSensSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, [this](double value) {
+                QSettings().setValue("vl70m/monitorBreathSensitivity", value);
+                if (AudioEngine *engine = m_scoreWindow ? m_scoreWindow->getAudioEngine() : nullptr)
+                    engine->setLiveMonitorBreathSensitivity(value);
+            });
+
+    // Live MIDI sink: the RtMidi callback hands every message straight to the
+    // audio engine's lock-free ring (no UI-thread hop), so monitor latency is
+    // just the audio buffer. Capturing starts only when a take starts.
+    if (AudioEngine *engine = scoreWindow ? scoreWindow->getAudioEngine() : nullptr) {
+        engine->setLiveMonitorBreathSensitivity(m_breathSensSpin->value());
+        m_recorder.setEventSink([engine](const MidiInputEvent &ev) {
+            engine->pushLiveMidiEvent(ev.status, ev.data1, ev.data2);
+        });
+    }
+    m_recorder.setCapturing(false);
+
+    m_liveTimer = new QTimer(this);
+    m_liveTimer->setInterval(40);
+    connect(m_liveTimer, &QTimer::timeout,
+            this, [this]() { updateLivePitchTable(false); });
 
     refreshInputPorts();
 
@@ -196,6 +318,7 @@ Vl70mRecordDialog::Vl70mRecordDialog(ScoreCanvasWindow *scoreWindow,
     }
 
     updatePitchNote();
+    updateMonitorNote();
 }
 
 void Vl70mRecordDialog::updatePitchNote()
@@ -232,8 +355,10 @@ void Vl70mRecordDialog::updatePitchNote()
 
 Vl70mRecordDialog::~Vl70mRecordDialog()
 {
+    stopMonitor();
+    m_recorder.setCapturing(false);
+    m_recorder.close();
     if (m_recording) {
-        m_recorder.close();
         restoreTargetState();
     }
 }
@@ -284,13 +409,17 @@ void Vl70mRecordDialog::onStartClicked()
     }
 
     const QString device = m_inputCombo->currentText();
-    QString error;
-    if (!m_recorder.open(device, &error)) {
-        m_status->setStyleSheet("color: #b00020;");
-        m_status->setText(error);
-        return;
+    if (!m_recorder.isOpen() || m_recorder.deviceName() != device) {
+        QString error;
+        if (!m_recorder.open(device, &error)) {
+            m_status->setStyleSheet("color: #b00020;");
+            m_status->setText(error);
+            return;
+        }
     }
     MidiInput::setConfiguredDevice(device);
+    m_recorder.takeEvents();          // discard anything captured before the take
+    m_recorder.setCapturing(true);
     QSettings().setValue("vl70m/recordBendRange", m_bendSpin->value());
 
     // Start from a clean transport. This may emit playbackStopped, but the
@@ -348,8 +477,11 @@ void Vl70mRecordDialog::finalizeTake()
     m_recording = false;
 
     const qint64 stopNs = m_recorder.elapsedNs();
-    m_recorder.close();
+    m_recorder.setCapturing(false);
     const QVector<MidiInputEvent> events = m_recorder.takeEvents();
+    // Keep the port open if live monitoring continues; otherwise close it.
+    if (!m_monitorBox || !m_monitorBox->isChecked())
+        m_recorder.close();
 
     restoreTargetState();
     setRecordingUi(false);
@@ -426,6 +558,7 @@ void Vl70mRecordDialog::setRecordingUi(bool recording)
     m_bendSpin->setEnabled(!recording);
     m_pitchCombo->setEnabled(!recording);
     m_muteBox->setEnabled(!recording);
+    m_monitorSourceCombo->setEnabled(!recording);
 }
 
 void Vl70mRecordDialog::restoreTargetState()
@@ -443,6 +576,241 @@ void Vl70mRecordDialog::done(int result)
         if (m_recording)
             finalizeTake();
     }
+    stopMonitor();
     restoreTargetState();
     QDialog::done(result);
+}
+
+int Vl70mRecordDialog::monitorVariation() const
+{
+    ScoreCanvas *canvas = m_scoreWindow ? m_scoreWindow->getScoreCanvas() : nullptr;
+    return canvas ? canvas->getActiveVariationForNewNotes() : 0;
+}
+
+SounitGraph *Vl70mRecordDialog::monitorGraphTemplate(AudioEngine *engine)
+{
+    if (!engine || !m_targetTrack)
+        return nullptr;
+    const int variation = monitorVariation();
+    SounitGraph *g = m_targetTrack->getGraphForVariation(variation);
+    if (g && g->isValid() && g->getSampleRate() != engine->getSampleRate()) {
+        // Graphs built at another rate would play at the wrong pitch.
+        m_targetTrack->rebuildAllGraphsAtRate(engine->getSampleRate());
+        g = m_targetTrack->getGraphForVariation(variation);
+    }
+    if (!g || !g->isValid())
+        return nullptr;
+    return g;
+}
+
+void Vl70mRecordDialog::updateMonitorNote()
+{
+    if (!m_monitorNote)
+        return;
+    m_monitorNote->setStyleSheet("color: gray; font-size: 10px;");
+    if (m_monitorBox && m_monitorBox->isChecked()) {
+        const int source = m_monitorSourceCombo->currentData().toInt();
+        if (source == 1) {
+            m_monitorNote->setText(
+                QString("Monitoring through Kala: %1 sounit (variation %2).")
+                    .arg(m_targetTrack ? m_targetTrack->getName() : QStringLiteral("track"))
+                    .arg(monitorVariation()));
+        } else {
+            m_monitorNote->setText(
+                "Monitoring through Kala: pure sine (pitch follows the mapping above).");
+        }
+        return;
+    }
+    if (m_monitorGraphUsable) {
+        m_monitorNote->setText(
+            "Live monitor plays incoming MIDI through Kala — pure sine by "
+            "default, or the target track's sounit. Pitch follows the Pitch "
+            "mapping and Bend range above; breath (CC2) drives volume. Works "
+            "before and during a take.");
+    } else {
+        m_monitorNote->setText(
+            "Live monitor plays incoming MIDI through Kala's pure sine. Pitch "
+            "follows the Pitch mapping and Bend range above; breath (CC2) "
+            "drives volume. The target track has no audio sounit (MIDI-only or "
+            "unbuilt), so only the sine is available.");
+    }
+}
+
+void Vl70mRecordDialog::onMonitorToggled(bool checked)
+{
+    if (checked) {
+        if (!startMonitor()) {
+            // startMonitor reported the problem; revert the checkbox.
+            {
+                QSignalBlocker blocker(m_monitorBox);
+                m_monitorBox->setChecked(false);
+            }
+            stopMonitor();
+            return;
+        }
+    } else {
+        stopMonitor();
+    }
+    updateMonitorNote();
+}
+
+bool Vl70mRecordDialog::startMonitor()
+{
+    AudioEngine *engine = m_scoreWindow ? m_scoreWindow->getAudioEngine() : nullptr;
+    if (!engine) {
+        m_status->setStyleSheet("color: #b00020;");
+        m_status->setText("No audio engine available for live monitoring.");
+        return false;
+    }
+    if (!m_inputCombo->currentData().toBool()) {
+        m_status->setStyleSheet("color: #b00020;");
+        m_status->setText("Select a MIDI input device for live monitoring.");
+        return false;
+    }
+    const QString device = m_inputCombo->currentText();
+    if (!m_recorder.isOpen() || m_recorder.deviceName() != device) {
+        QString error;
+        if (!m_recorder.open(device, &error)) {
+            m_status->setStyleSheet("color: #b00020;");
+            m_status->setText(error);
+            return false;
+        }
+        MidiInput::setConfiguredDevice(device);
+    }
+
+    applyMonitorSource(engine);
+    engine->setLiveMonitorBendRange(m_bendSpin->value());
+    engine->setLiveMonitorBreathSensitivity(m_breathSensSpin->value());
+    updateLivePitchTable(true);
+    engine->setLiveMonitorActive(true);
+    m_liveTimer->start();
+    m_status->setStyleSheet("");
+    return true;
+}
+
+void Vl70mRecordDialog::stopMonitor()
+{
+    if (m_liveTimer)
+        m_liveTimer->stop();
+    if (AudioEngine *engine = m_scoreWindow ? m_scoreWindow->getAudioEngine() : nullptr) {
+        engine->setLiveMonitorActive(false);
+        engine->setLiveMonitorGraph(nullptr);
+    }
+    if (!m_recording)
+        m_recorder.close();
+    updateMonitorNote();
+}
+
+void Vl70mRecordDialog::applyMonitorSource(AudioEngine *engine)
+{
+    if (!engine)
+        return;
+    int source = m_monitorSourceCombo->currentData().toInt();
+    SounitGraph *g = (source == 1) ? monitorGraphTemplate(engine) : nullptr;
+    if (source == 1 && !g) {
+        // Sounit unavailable (e.g. MIDI-only track): fall back to the sine.
+        source = 0;
+        {
+            QSignalBlocker blocker(m_monitorSourceCombo);
+            m_monitorSourceCombo->setCurrentIndex(0);
+        }
+    }
+    engine->setLiveMonitorGraph(g);
+    engine->setLiveMonitorSource(source);
+}
+
+void Vl70mRecordDialog::onMonitorSourceChanged()
+{
+    AudioEngine *engine = m_scoreWindow ? m_scoreWindow->getAudioEngine() : nullptr;
+    if (m_monitorBox && m_monitorBox->isChecked() && engine) {
+        applyMonitorSource(engine);
+        engine->setLiveMonitorActive(true);
+    }
+    updateMonitorNote();
+}
+
+void Vl70mRecordDialog::onDeviceChanged()
+{
+    if (!m_monitorBox || !m_monitorBox->isChecked() || m_recording)
+        return;
+    if (!m_inputCombo->currentData().toBool())
+        return;
+    const QString device = m_inputCombo->currentText();
+    if (m_recorder.isOpen() && m_recorder.deviceName() == device)
+        return;
+    QString error;
+    if (!m_recorder.open(device, &error)) {
+        m_status->setStyleSheet("color: #b00020;");
+        m_status->setText(error);
+        {
+            QSignalBlocker blocker(m_monitorBox);
+            m_monitorBox->setChecked(false);
+        }
+        stopMonitor();
+        return;
+    }
+    MidiInput::setConfiguredDevice(device);
+}
+
+void Vl70mRecordDialog::updateLivePitchTable(bool force)
+{
+    AudioEngine *engine = m_scoreWindow ? m_scoreWindow->getAudioEngine() : nullptr;
+    ScoreCanvas *canvas = m_scoreWindow ? m_scoreWindow->getScoreCanvas() : nullptr;
+    if (!engine || !canvas)
+        return;
+
+    // While recording, follow the take's own clock (transportStartMs + time
+    // since the take started) — the same basis buildNotes() maps notes on.
+    // That keeps the monitor in step even when the transport never runs
+    // (an empty score: play() returns without starting, isPlaying stays
+    // false), where the transport position would sit at the start forever.
+    double atMs;
+    if (m_recording && m_t0Ns >= 0) {
+        atMs = m_transportStartMs
+               + static_cast<double>(m_recorder.elapsedNs() - m_t0Ns) / 1e6;
+    } else if (m_scoreWindow->isTransportPlaying()) {
+        atMs = m_scoreWindow->getPlaybackTime();
+    } else {
+        atMs = m_scoreWindow->getPlaybackStartPosition();
+    }
+    if (atMs < 0.0)
+        atMs = 0.0;
+    const int mappingData = m_pitchCombo->currentData().toInt();
+    const Scale scale = canvas->getScaleAtTime(atMs);
+    const double base = canvas->getBaseFrequencyAtTime(atMs);
+
+    // Recompute only when the effective mapping changed (scale/key/base).
+    QString key = QString("%1|%2|%3|%4|%5")
+            .arg(mappingData)
+            .arg(scale.getScaleId())
+            .arg(scale.getDegreeCount())
+            .arg(scale.getTonicIndex())
+            .arg(base, 0, 'g', 17);
+    for (int d = 0; d < scale.getDegreeCount(); ++d)
+        key += "|" + QString::number(scale.getRatio(d), 'g', 17);
+    if (!force && key == m_liveScaleKey)
+        return;
+    m_liveScaleKey = key;
+
+    const bool whiteKeyMode = (mappingData == -2);
+    const Vl70mTuning::Entry *entry =
+        (mappingData >= 0 && mappingData < m_tuningEntries.size())
+            ? &m_tuningEntries[mappingData] : nullptr;
+
+    QVector<double> table(128);
+    for (int note = 0; note < 128; ++note) {
+        const double keyHz = 440.0 * std::pow(2.0, (note - 69) / 12.0);
+        double hz = -1.0;
+        if (entry) {
+            hz = Vl70mTuning::tunedPitchHz(note, *entry);
+        } else if (whiteKeyMode) {
+            hz = Vl70mTuning::whiteKeyDegreePitchHz(note, scale, base);
+            if (!(hz > 0.0))
+                hz = snapToScaleQuiet(scale, base, keyHz);
+        } else {
+            hz = snapToScaleQuiet(scale, base, keyHz);
+        }
+        table[note] = (hz > 0.0) ? hz : keyHz;
+    }
+    engine->setLiveMonitorPitchTable(table);
 }

@@ -1,4 +1,5 @@
 #include "vl70mtakeconverter.h"
+#include "track.h"
 #include <QHash>
 #include <QSet>
 #include <algorithm>
@@ -62,6 +63,58 @@ bool buildCcCurve(const QVector<QPair<double, int>> &points,
     }
     curve->sortPoints();
     return !curve->isEmpty();
+}
+
+// A recorded legato phrase keeps the performance's own breath shape. The
+// renderer and canvas play/display a legato chain through ONE phrase-wide
+// legato curve; without a stored curve they fall back to
+// Track::defaultLegatoCurve, which samples each member at 25% and smooths
+// the breath nuances away. Laying every member's recorded dynamics curve
+// end-to-end on the chain timeline and storing that as the phrase curve
+// preserves the take's breath exactly (and matches each note's own curve).
+void materializeRecordedLegatoCurves(QVector<Note> &notes)
+{
+    const QVector<Track::LegatoChainInfo> chains = Track::computeLegatoChains(notes);
+    for (int head = 0; head < notes.size(); ++head) {
+        if (chains[head].chainFirst != head || chains[head].chainLast == head)
+            continue;
+
+        QVector<int> members;
+        for (int i = 0; i < notes.size(); ++i)
+            if (chains[i].chainFirst == head) members.append(i);
+        std::sort(members.begin(), members.end(), [&notes](int a, int b) {
+            return notes[a].getStartTime() < notes[b].getStartTime();
+        });
+        if (members.size() < 2) continue;
+
+        const double chainStart = notes[members.first()].getStartTime();
+        const double chainSpan = notes[members.last()].getEndTime() - chainStart;
+        if (chainSpan <= 0.0) continue;
+
+        Curve phraseCurve;
+        for (int idx : members) {
+            const Note &n = notes[idx];
+            const double t0 = (n.getStartTime() - chainStart) / chainSpan;
+            const double t1 = (n.getEndTime() - chainStart) / chainSpan;
+            const Curve &dyn = n.getDynamicsCurve();
+            if (dyn.isEmpty()) {
+                const double v = n.getDynamics();
+                phraseCurve.addPoint(t0, v);
+                phraseCurve.addPoint(t1, v);
+            } else {
+                for (const Curve::Point &p : dyn.getPoints())
+                    phraseCurve.addPoint(t0 + p.time * (t1 - t0), p.value);
+            }
+        }
+        phraseCurve.sortPoints();
+        if (phraseCurve.isEmpty()) continue;
+
+        // Replicated on every member, like ApplyLegatoCurveCommand does.
+        for (int idx : members) {
+            notes[idx].setLegatoCurve(phraseCurve);
+            notes[idx].setRenderDirty(true);
+        }
+    }
 }
 
 } // namespace
@@ -271,6 +324,8 @@ QVector<Note> buildNotes(
     std::sort(notes.begin(), notes.end(), [](const Note &a, const Note &b) {
         return a.getStartTime() < b.getStartTime();
     });
+
+    materializeRecordedLegatoCurves(notes);
 
     if (capturedRows) {
         capturedRows->clear();

@@ -22,6 +22,11 @@ namespace {
 // stop resets arrive. The single tuning knob if a release tail ever gets cut.
 constexpr double kMidiStreamEndGraceMs = 100.0;
 
+// Live monitor: normalized breath at or below which breath counts as stopped
+// (CC2 0-1). Above it a MIDI note-off is ignored so a soft breath sustain
+// below the controller's own note-off threshold keeps sounding.
+constexpr double kLiveBreathFloor = 0.008;
+
 } // namespace
 
 AudioEngine::AudioEngine()
@@ -50,12 +55,18 @@ AudioEngine::AudioEngine()
     // trackGraphs initialized as empty QMap
     // renderSegments initialized as empty vector
     // playbackTracks initialized as empty QList
+
+    // Live monitor defaults: 12-ET pitch table.
+    for (int n = 0; n < 128; ++n)
+        m_livePitchHz[n].store(440.0 * std::pow(2.0, (n - 69) / 12.0),
+                               std::memory_order_relaxed);
 }
 
 AudioEngine::~AudioEngine()
 {
     stopDeviceNotifier();
     shutdown();
+    clearLiveGraphs();
     clearAllGraphs();
     closeMidiOut();
 }
@@ -113,6 +124,9 @@ void AudioEngine::shutdown()
     }
 
     initialized = false;
+    // The callback is stopped; drop any live-monitor state.
+    m_liveActive.store(false);
+    clearLiveGraphs();
     std::cout << "AudioEngine shut down" << std::endl;
 }
 
@@ -338,6 +352,7 @@ int AudioEngine::audioCallback(void *outputBuffer, void *inputBuffer,
                 // the slot runs after the callback released the lock.
                 emit engine->trackPlaybackEnded();
             }
+            engine->mixLiveMonitor(buffer, nFrames);
             engine->trackPlaybackTimeMs.store(currentTimeMs + bufferDurationMs);
             return 0;
         }
@@ -493,6 +508,9 @@ int AudioEngine::audioCallback(void *outputBuffer, void *inputBuffer,
             engine->currentSample.fetch_add(1);
         }
     }
+
+    // Live monitor (Record VL70-m dialog) mixes on top of every playback mode.
+    engine->mixLiveMonitor(buffer, nFrames);
 
     return 0;
 }
@@ -1902,6 +1920,399 @@ void AudioEngine::stopTrackPlayback()
     closeMidiOut();
 
     std::cout << "AudioEngine: Track playback stopped" << std::endl;
+}
+
+// ========== Live monitor (Record VL70-m dialog) ==========
+
+void AudioEngine::setLiveMonitorActive(bool active)
+{
+    if (active)
+        m_liveResetRequested.store(true, std::memory_order_release);
+    m_liveActive.store(active, std::memory_order_release);
+}
+
+void AudioEngine::setLiveMonitorSource(int source)
+{
+    m_liveSource.store(source, std::memory_order_relaxed);
+}
+
+void AudioEngine::setLiveMonitorBendRange(double semitones)
+{
+    m_liveBendRange.store(semitones, std::memory_order_relaxed);
+}
+
+void AudioEngine::setLiveMonitorBreathSensitivity(double sensitivity)
+{
+    m_liveBreathSensitivity.store(sensitivity, std::memory_order_relaxed);
+}
+
+void AudioEngine::setLiveMonitorPitchTable(const QVector<double> &hzByNote)
+{
+    for (int n = 0; n < 128; ++n) {
+        double hz = n < hzByNote.size() ? hzByNote[n] : 0.0;
+        if (!(hz > 0.0))
+            hz = 440.0 * std::pow(2.0, (n - 69) / 12.0);
+        m_livePitchHz[n].store(hz, std::memory_order_relaxed);
+    }
+}
+
+void AudioEngine::pushLiveMidiEvent(unsigned char status, unsigned char data1, unsigned char data2)
+{
+    const uint32_t head = m_liveQueueHead.load(std::memory_order_relaxed);
+    const uint32_t tail = m_liveQueueTail.load(std::memory_order_acquire);
+    if (head - tail >= kLiveQueueSize)
+        return;  // queue full: drop (UI stalled)
+    LiveMidiEvent &slot = m_liveQueue[head & (kLiveQueueSize - 1)];
+    slot.status = status;
+    slot.data1 = data1;
+    slot.data2 = data2;
+    m_liveQueueHead.store(head + 1, std::memory_order_release);
+}
+
+void AudioEngine::setLiveMonitorGraph(SounitGraph *graphTemplate)
+{
+    // Clone on the UI thread (allocation happens here, never in the callback).
+    std::array<SounitGraph*, kLiveVoiceCount> fresh{{nullptr, nullptr}};
+    if (graphTemplate && graphTemplate->isValid()) {
+        for (int i = 0; i < kLiveVoiceCount; ++i)
+            fresh[i] = graphTemplate->clone();
+    }
+
+    std::array<SounitGraph*, kLiveVoiceCount> old{{nullptr, nullptr}};
+    {
+        std::lock_guard<std::mutex> lock(m_liveMutex);
+        old = m_liveGraphs;
+        m_liveGraphs = fresh;
+        m_liveGraphGeneration.fetch_add(1, std::memory_order_acq_rel);
+    }
+    for (SounitGraph *g : old)
+        delete g;
+}
+
+void AudioEngine::clearLiveGraphs()
+{
+    setLiveMonitorGraph(nullptr);
+}
+
+void AudioEngine::resetLiveVoices()
+{
+    for (LiveVoice &v : m_liveVoices)
+        v = LiveVoice();
+    m_liveCurrentNote = -1;
+    m_liveSawBreath = false;
+    m_liveBreath = 0.0;
+    m_liveSawCc7 = false;
+    m_liveCc7 = 0.0;
+    m_liveBendSemis = 0.0;
+    m_liveSmoothedBend = 0.0;
+}
+
+int AudioEngine::allocateLiveVoice()
+{
+    for (int i = 0; i < kLiveVoiceCount; ++i)
+        if (!m_liveVoices[i].active)
+            return i;
+    // Prefer a releasing voice over a held one, then the oldest.
+    int best = -1;
+    for (int i = 0; i < kLiveVoiceCount; ++i) {
+        if (!m_liveVoices[i].held &&
+            (best < 0 || m_liveVoices[i].age < m_liveVoices[best].age))
+            best = i;
+    }
+    if (best >= 0)
+        return best;
+    for (int i = 0; i < kLiveVoiceCount; ++i)
+        if (best < 0 || m_liveVoices[i].age < m_liveVoices[best].age)
+            best = i;
+    return best < 0 ? 0 : best;
+}
+
+void AudioEngine::handleLiveMidiEvent(const LiveMidiEvent &ev, int source)
+{
+    const unsigned char type = ev.status & 0xF0;
+
+    if (type == 0xB0) {  // control change
+        if (ev.data1 == 2) {        // breath (WX5)
+            m_liveSawBreath = true;
+            m_liveBreath = ev.data2 / 127.0;
+            // Breath is the gate: when it reaches rest (near zero) any
+            // still-sounding voice ends, even if its MIDI note-off never
+            // arrived or arrived early at the controller's own threshold.
+            if (m_liveBreath <= kLiveBreathFloor) {
+                for (LiveVoice &v : m_liveVoices)
+                    if (v.active && v.held)
+                        v.held = false;
+                m_liveCurrentNote = -1;
+            }
+        } else if (ev.data1 == 7) { // volume (fallback when no breath)
+            m_liveSawCc7 = true;
+            m_liveCc7 = ev.data2 / 127.0;
+        }
+        return;
+    }
+    if (type == 0xE0) {  // pitch bend
+        const int bend = static_cast<int>(ev.data1) |
+                         (static_cast<int>(ev.data2) << 7);
+        const double range = m_liveBendRange.load(std::memory_order_relaxed);
+        m_liveBendSemis = (bend - 8192) / 8192.0 * range;
+        return;
+    }
+    if (type != 0x80 && type != 0x90)
+        return;
+
+    const bool noteOn = (type == 0x90 && ev.data2 > 0);
+    const int note = ev.data1;
+
+    if (!noteOn) {
+        // A legato transition delivers the previous note's off after the new
+        // note-on; only an off matching the sounding note closes it.
+        if (note != m_liveCurrentNote)
+            return;
+        m_liveCurrentNote = -1;
+        // While breath is still flowing, keep the voice sounding: the
+        // controller's own note-off threshold sits above a soft sustain, and
+        // breath reaching rest is what ends the note (see the CC2 handler).
+        if (m_liveSawBreath && m_liveBreath > kLiveBreathFloor)
+            return;
+        for (LiveVoice &v : m_liveVoices)
+            if (v.active && v.held && v.noteNumber == note)
+                v.held = false;
+        return;
+    }
+
+    // Reuse a held voice as the WX5's legato continuation (new note-on while
+    // the previous note is still held); otherwise allocate a fresh voice.
+    int vi = -1;
+    for (int i = 0; i < kLiveVoiceCount; ++i) {
+        if (m_liveVoices[i].active && m_liveVoices[i].held) {
+            vi = i;
+            break;
+        }
+    }
+    const bool legato = (vi >= 0);
+    if (!legato) {
+        vi = allocateLiveVoice();
+        if (source == 1 && !m_liveGraphs[vi])
+            return;
+    } else if (source == 1 && !m_liveGraphs[vi]) {
+        return;
+    }
+
+    double keyHz = 440.0 * std::pow(2.0, (note - 69) / 12.0);
+    const double mapped = m_livePitchHz[note].load(std::memory_order_relaxed);
+    if (mapped > 0.0)
+        keyHz = mapped;
+
+    LiveVoice &v = m_liveVoices[vi];
+    const uint64_t age = ++m_liveAge;
+    if (!legato) {
+        v = LiveVoice();
+        v.pitch = keyHz * std::pow(2.0, m_liveSmoothedBend / 12.0);
+    }
+    v.active = true;
+    v.held = true;
+    v.isLegato = legato;
+    v.noteNumber = note;
+    v.mappedHz = keyHz;
+    v.age = age;
+
+    if (source == 1) {
+        SounitGraph *g = m_liveGraphs[vi];
+        v.hasTail = g->hasTail();
+        g->reset(legato);
+    }
+    m_liveCurrentNote = note;
+}
+
+void AudioEngine::mixLiveMonitor(float *buffer, unsigned int nFrames)
+{
+    if (!m_liveActive.load(std::memory_order_acquire)) {
+        // Discard queued events; reset once after monitoring stops.
+        const uint32_t head = m_liveQueueHead.load(std::memory_order_acquire);
+        m_liveQueueTail.store(head, std::memory_order_release);
+        if (m_liveWasActive) {
+            resetLiveVoices();
+            m_liveWasActive = false;
+            m_liveAudioGraphGen = m_liveGraphGeneration.load(std::memory_order_acquire);
+        }
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(m_liveMutex);
+
+    const uint32_t gen = m_liveGraphGeneration.load(std::memory_order_acquire);
+    const int source = m_liveSource.load(std::memory_order_relaxed);
+    if (!m_liveWasActive ||
+        m_liveResetRequested.exchange(false, std::memory_order_acq_rel)) {
+        resetLiveVoices();
+        // Drop anything queued before arming so stale notes can't sound.
+        m_liveQueueTail.store(m_liveQueueHead.load(std::memory_order_acquire),
+                              std::memory_order_release);
+        m_liveAudioGraphGen = gen;
+        m_liveAudioSource = source;
+        m_liveWasActive = true;
+    } else if (gen != m_liveAudioGraphGen || source != m_liveAudioSource) {
+        resetLiveVoices();
+        m_liveAudioGraphGen = gen;
+        m_liveAudioSource = source;
+    }
+
+    // Apply queued MIDI events at the start of this buffer.
+    uint32_t tail = m_liveQueueTail.load(std::memory_order_relaxed);
+    const uint32_t head = m_liveQueueHead.load(std::memory_order_acquire);
+    while (tail != head) {
+        handleLiveMidiEvent(m_liveQueue[tail & (kLiveQueueSize - 1)], source);
+        ++tail;
+    }
+    m_liveQueueTail.store(tail, std::memory_order_release);
+
+    bool anyActive = false;
+    for (const LiveVoice &v : m_liveVoices)
+        if (v.active) { anyActive = true; break; }
+
+    const double sr = static_cast<double>(sampleRate);
+    const double dt = 1.0 / sr;
+    const double kDynRise = 1.0 - std::exp(-dt / 0.035);  // 35 ms voice attack
+    const double kDynFall = 1.0 - std::exp(-dt / 0.040);  // 40 ms fall
+    const double kPitch = 1.0 - std::exp(-dt / 0.002);    // 2 ms pitch smoothing
+    const double kGateAtk = 1.0 - std::exp(-dt / 0.010);
+    const double kGateRel = 1.0 - std::exp(-dt / 0.030);
+    const double twoPi = 6.28318530717958647692;
+    const double kSineGain = 0.30;
+    const double pSustain = 0.5;        // virtual progress where live notes hold
+    const double attackSec = 0.35;      // time to reach the sustain progress
+    const double releaseSec = 0.15;     // progress ramp 0.5 -> 1.0 on note-off
+    const size_t tailSilenceRequired = static_cast<size_t>(0.1 * sr);
+    const size_t tailMaxSamples = static_cast<size_t>(8.0 * sr);
+
+    // Breath is an amplitude scale: sensitivity 0.5 = squared, 1.0 = linear,
+    // 2.0 = square root, 4.0 = fourth root (higher = softer breath becomes
+    // audible sooner; full-breath level stays the same). Exponent = 1/sens.
+    const double sensitivity = std::clamp(
+        m_liveBreathSensitivity.load(std::memory_order_relaxed), 0.25, 4.0);
+    const double breathExponent = 1.0 / sensitivity;
+    const auto breathCurve = [breathExponent](double x) {
+        return std::pow(std::clamp(x, 0.0, 1.0), breathExponent);
+    };
+    // Note-on only selects the pitch: the sound itself is gated by breath.
+    // With no breath (or CC7) yet received the target is silence — velocity
+    // never starts a note, so a soft breath ramp always begins from zero.
+    const double targetDyn = m_liveSawBreath
+        ? breathCurve(m_liveBreath)
+        : (m_liveSawCc7 ? breathCurve(m_liveCc7) : 0.0);
+
+    for (unsigned int i = 0; i < nFrames; ++i) {
+        // Track bend even when no note is sounding.
+        m_liveSmoothedBend += (m_liveBendSemis - m_liveSmoothedBend) * kPitch;
+        if (!anyActive)
+            continue;
+
+        double left = 0.0;
+        double right = 0.0;
+        const double bendRatio = std::pow(2.0, m_liveSmoothedBend / 12.0);
+
+        for (int vi = 0; vi < kLiveVoiceCount; ++vi) {
+            LiveVoice &v = m_liveVoices[vi];
+            if (!v.active)
+                continue;
+
+            const double targetPitch = v.mappedHz * bendRatio;
+            v.pitch += (targetPitch - v.pitch) * kPitch;
+            // Each voice's own breath level starts at 0 on note-on and
+            // follows the breath signal, so a fresh note swells in from
+            // silence instead of jumping to the current breath level.
+            const double kDyn = (targetDyn > v.dyn) ? kDynRise : kDynFall;
+            v.dyn += (targetDyn - v.dyn) * kDyn;
+
+            if (source == 0) {
+                // ---- Pure sine pitch reference ----
+                const double gateTarget = v.held ? 1.0 : 0.0;
+                v.gate += (gateTarget - v.gate) *
+                          (v.held ? kGateAtk : kGateRel);
+                if (!v.held && v.gate < 0.0005) {
+                    v = LiveVoice();
+                    continue;
+                }
+                v.phase += twoPi * v.pitch / sr;
+                if (v.phase >= twoPi)
+                    v.phase -= twoPi;
+                const double s = std::sin(v.phase) * v.dyn *
+                                 v.gate * kSineGain;
+                left += s;
+                right += s;
+                continue;
+            }
+
+            // ---- Cloned sounit graph voice ----
+            SounitGraph *g = m_liveGraphs[vi];
+            if (!g) {
+                v = LiveVoice();
+                continue;
+            }
+
+            const double gateTarget =
+                (!v.held && v.progress >= 1.0 && !v.tailMode) ? 0.0 : 1.0;
+            v.gate += (gateTarget - v.gate) *
+                      (gateTarget > v.gate ? kGateAtk : kGateRel);
+
+            if (v.held) {
+                if (v.progress < pSustain)
+                    v.progress = std::min(pSustain,
+                                          v.progress + dt * pSustain / attackSec);
+            } else if (!v.tailMode) {
+                v.progress = std::min(1.0,
+                                      v.progress + dt * pSustain / releaseSec);
+                if (v.progress >= 1.0 && v.hasTail) {
+                    v.tailMode = true;
+                    v.tailSilenceRun = 0;
+                    v.tailSamples = 0;
+                }
+            }
+
+            const bool hasPostIR = g->hasPostRenderIR();
+            double out = 0.0;
+
+            if (v.tailMode) {
+                const double s = g->generateSampleLive(
+                    v.pitch, 1.0, v.isLegato, true, v.dyn);
+                out = hasPostIR ? g->processPostIR(s, s * v.dyn, true)
+                                : s * v.dyn;
+                if (std::fabs(out) < 0.001) {
+                    if (++v.tailSilenceRun >= tailSilenceRequired) {
+                        v = LiveVoice();
+                        continue;
+                    }
+                } else {
+                    v.tailSilenceRun = 0;
+                }
+                if (++v.tailSamples >= tailMaxSamples) {
+                    v = LiveVoice();
+                    continue;
+                }
+            } else {
+                const double s = g->generateSampleLive(
+                    v.pitch, v.progress, v.isLegato, false, v.dyn);
+                out = hasPostIR
+                    ? g->processPostIR(s * v.gate, s * v.gate * v.dyn, false)
+                    : s * v.dyn * v.gate;
+                if (!v.held && v.progress >= 1.0 && !v.hasTail &&
+                    v.gate < 0.0005) {
+                    v = LiveVoice();
+                    continue;
+                }
+            }
+
+            double pan = g->hasPan() ? g->getPanValue() : 0.0;
+            pan = std::clamp(pan, -1.0, 1.0);
+            left += out * std::min(1.0, 1.0 - pan);
+            right += out * std::min(1.0, 1.0 + pan);
+        }
+
+        buffer[i * 2] = std::clamp(static_cast<float>(buffer[i * 2] + left),
+                                   -1.0f, 1.0f);
+        buffer[i * 2 + 1] = std::clamp(static_cast<float>(buffer[i * 2 + 1] + right),
+                                       -1.0f, 1.0f);
+    }
 }
 
 // ========== Audio Device Change Detection ==========

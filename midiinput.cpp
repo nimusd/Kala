@@ -140,6 +140,13 @@ void MidiInputRecorder::onMessage(const std::vector<unsigned char> &message)
     event.data1 = message[1];
     event.data2 = message[2];
 
+    // Live monitor path first: lock-free hand-off to the audio callback.
+    if (m_sink)
+        m_sink(event);
+
+    if (!m_capturing.load(std::memory_order_relaxed))
+        return;
+
     QMutexLocker lock(&m_mutex);
     m_events.append(event);
 }

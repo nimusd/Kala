@@ -2,7 +2,228 @@
 #include "scorecanvas.h"
 #include "track.h"
 #include <QDebug>
+#include <QHash>
+#include <QSet>
+#include <algorithm>
 #include <cmath>
+
+namespace {
+
+// ============================================================================
+// Stored phrase-wide legato curves vs per-note dynamics edits
+// ============================================================================
+// For a legato chain the renderer and canvas play ONE phrase-wide curve: the
+// stored legato curve when present (recorded takes materialize it, Apply
+// Legato Curve stores it), else Track::defaultLegatoCurve derived from the
+// members' own curves. When stored, a member's own dynamicsCurve is dormant,
+// so a dynamics command that only edits per-note curves changes nothing for
+// the chain. These helpers mirror each edited member's change into the stored
+// phrase curve (splicing the member's time slice) and snapshot the old phrase
+// curves for undo.
+
+// The phrase curve the renderer actually uses for this chain: the first
+// member (start order) with a stored curve wins, matching effectiveLegatoCurve.
+static Curve legatoPhraseCurveOf(const LegatoPhraseCurveState &st)
+{
+    for (const Curve &c : st.oldCurves)
+        if (!c.isEmpty()) return c;
+    return Curve{};
+}
+
+// The slice of `phraseCurve` that the canvas/renderer play for `idx`,
+// expressed in the note's own normalized time 0..1.
+static Curve legatoPhraseSliceLocal(const QVector<Note> &notes,
+                                    const QVector<int> &members,
+                                    const Curve &phraseCurve,
+                                    int idx)
+{
+    Curve slice;
+    if (members.isEmpty() || idx < 0 || idx >= notes.size())
+        return slice;
+    if (members.first() < 0 || members.last() >= notes.size())
+        return slice;
+    const double chainStart = notes[members.first()].getStartTime();
+    const double chainSpan = notes[members.last()].getEndTime() - chainStart;
+    if (chainSpan <= 0.0)
+        return slice;
+
+    const Note &n = notes[idx];
+    const double t0 = qBound(0.0, (n.getStartTime() - chainStart) / chainSpan, 1.0);
+    const double t1 = qBound(0.0, (n.getEndTime() - chainStart) / chainSpan, 1.0);
+    if (t1 <= t0)
+        return slice;
+
+    slice.addPoint(0.0, qBound(0.0, phraseCurve.valueAt(t0), 1.0),
+                   phraseCurve.pressureAt(t0));
+    for (const Curve::Point &p : phraseCurve.getPoints()) {
+        if (p.time <= t0 || p.time >= t1) continue;
+        const double localT = qBound(0.0, (p.time - t0) / (t1 - t0), 1.0);
+        slice.addPoint(localT, qBound(0.0, p.value, 1.0), p.pressure);
+    }
+    slice.addPoint(1.0, qBound(0.0, phraseCurve.valueAt(t1), 1.0),
+                   phraseCurve.pressureAt(t1));
+    slice.sortPoints();
+    return slice;
+}
+
+// Capture every legato chain touched by `editedIndices` whose phrase curve is
+// stored (not derived). Grouping mirrors ScoreCanvas::rebuildLegatoSliceCache
+// and the renderer: chains are computed per track.
+static QVector<LegatoPhraseCurveState> captureAffectedLegatoPhrases(
+        const QVector<Note> &notes, const QVector<int> &editedIndices)
+{
+    QVector<LegatoPhraseCurveState> states;
+    if (editedIndices.isEmpty()) return states;
+
+    QSet<int> editedSet;
+    for (int idx : editedIndices) editedSet.insert(idx);
+
+    QHash<int, QVector<int>> indicesByTrack;
+    for (int i = 0; i < notes.size(); ++i)
+        indicesByTrack[notes[i].getTrackIndex()].append(i);
+
+    for (auto it = indicesByTrack.constBegin(); it != indicesByTrack.constEnd(); ++it) {
+        const QVector<int> &trackIndices = it.value();
+        if (trackIndices.size() < 2) continue;
+
+        QList<Note> filtered;
+        filtered.reserve(trackIndices.size());
+        for (int idx : trackIndices) filtered.append(notes[idx]);
+
+        const QVector<Track::LegatoChainInfo> chains =
+            Track::computeLegatoChains(filtered);
+
+        for (int pos = 0; pos < trackIndices.size(); ++pos) {
+            if (chains[pos].chainFirst != pos || chains[pos].chainLast == pos)
+                continue;
+
+            QVector<int> members;
+            for (int j = 0; j < trackIndices.size(); ++j)
+                if (chains[j].chainFirst == pos) members.append(trackIndices[j]);
+            std::sort(members.begin(), members.end(),
+                      [&notes](int a, int b) {
+                          return notes[a].getStartTime() < notes[b].getStartTime();
+                      });
+            if (members.size() < 2) continue;
+
+            bool touchesSelection = false;
+            bool hasStored = false;
+            for (int idx : members) {
+                if (editedSet.contains(idx)) touchesSelection = true;
+                if (notes[idx].hasLegatoCurve()) hasStored = true;
+            }
+            if (!touchesSelection || !hasStored) continue;
+
+            LegatoPhraseCurveState st;
+            st.members = members;
+            for (int idx : members) {
+                st.oldCurves.append(notes[idx].getLegatoCurve());
+                st.oldControlPoints.append(
+                    notes[idx].getEnvelopeControlPoints(QStringLiteral("Legato")));
+            }
+            states.append(st);
+        }
+    }
+    return states;
+}
+
+// The curve a dynamics edit should transform for `idx`: the stored phrase
+// slice when the note is in an affected legato chain (`out` is filled, return
+// true). Returns false for standalone notes so the caller uses the note's own
+// dynamics curve.
+static bool legatoDynamicsEditBase(const QVector<Note> &notes,
+                                   const QVector<LegatoPhraseCurveState> &states,
+                                   int idx, Curve *out)
+{
+    for (const LegatoPhraseCurveState &st : states) {
+        if (!st.members.contains(idx)) continue;
+        const Curve phraseCurve = legatoPhraseCurveOf(st);
+        if (phraseCurve.isEmpty()) return false;
+        const Curve slice = legatoPhraseSliceLocal(notes, st.members, phraseCurve, idx);
+        if (slice.isEmpty()) return false;
+        if (out) *out = slice;
+        return true;
+    }
+    return false;
+}
+
+// Replace the edited members' slices in each captured chain's stored phrase
+// curve with `newLocalCurves` (note index -> replacement curve over that
+// note's own 0..1 time), replicate the result on every member, and drop the
+// now-stale "Legato" editor shapes so the legato dialog re-derives from the
+// updated curve.
+static void applyLegatoPhraseCurveEdits(QVector<Note> &notes,
+                                        const QVector<LegatoPhraseCurveState> &states,
+                                        const QHash<int, Curve> &newLocalCurves)
+{
+    for (const LegatoPhraseCurveState &st : states) {
+        const Curve oldPhrase = legatoPhraseCurveOf(st);
+        if (oldPhrase.isEmpty() || st.members.isEmpty()) continue;
+        const double chainStart = notes[st.members.first()].getStartTime();
+        const double chainSpan = notes[st.members.last()].getEndTime() - chainStart;
+        if (chainSpan <= 0.0) continue;
+
+        struct Slice { double t0, t1; Curve curve; };
+        QVector<Slice> slices;
+        for (int idx : st.members) {
+            auto it = newLocalCurves.constFind(idx);
+            if (it == newLocalCurves.constEnd()) continue;
+            const Note &n = notes[idx];
+            const double t0 = qBound(0.0, (n.getStartTime() - chainStart) / chainSpan, 1.0);
+            const double t1 = qBound(0.0, (n.getEndTime() - chainStart) / chainSpan, 1.0);
+            if (t1 <= t0) continue;
+            slices.append({t0, t1, it.value()});
+        }
+        if (slices.isEmpty()) continue;
+
+        Curve edited;
+        for (const Curve::Point &p : oldPhrase.getPoints()) {
+            bool inEditedSlice = false;
+            for (const Slice &s : slices) {
+                if (p.time >= s.t0 - 1e-9 && p.time <= s.t1 + 1e-9) {
+                    inEditedSlice = true;
+                    break;
+                }
+            }
+            if (!inEditedSlice)
+                edited.addPoint(p.time, p.value, p.pressure);
+        }
+        for (const Slice &s : slices) {
+            for (const Curve::Point &p : s.curve.getPoints()) {
+                const double t = s.t0 + qBound(0.0, p.time, 1.0) * (s.t1 - s.t0);
+                edited.addPoint(t, qBound(0.0, p.value, 1.0), p.pressure);
+            }
+        }
+        edited.sortPoints();
+        if (edited.isEmpty()) continue;
+
+        for (int idx : st.members) {
+            notes[idx].setLegatoCurve(edited);
+            notes[idx].removeEnvelopeControlPoints(QStringLiteral("Legato"));
+            notes[idx].setRenderDirty(true);
+        }
+    }
+}
+
+static void restoreLegatoPhraseCurves(QVector<Note> &notes,
+                                      const QVector<LegatoPhraseCurveState> &states)
+{
+    for (const LegatoPhraseCurveState &st : states) {
+        for (int i = 0; i < st.members.size(); ++i) {
+            const int idx = st.members[i];
+            if (idx < 0 || idx >= notes.size()) continue;
+            notes[idx].setLegatoCurve(i < st.oldCurves.size() ? st.oldCurves[i] : Curve{});
+            if (i < st.oldControlPoints.size() && !st.oldControlPoints[i].isEmpty())
+                notes[idx].setEnvelopeControlPoints(QStringLiteral("Legato"),
+                                                     st.oldControlPoints[i]);
+            else
+                notes[idx].removeEnvelopeControlPoints(QStringLiteral("Legato"));
+            notes[idx].setRenderDirty(true);
+        }
+    }
+}
+
+} // anonymous namespace
 
 // ============================================================================
 // Add Note Command
@@ -570,6 +791,10 @@ ApplyDynamicsCurveCommand::ApplyDynamicsCurveCommand(Phrase *phrase,
                 notes[idx].getEnvelopeControlPoints(QStringLiteral("Dynamics")));
         }
     }
+
+    // Stored legato phrase curves are what a chain actually renders/plays;
+    // snapshot them so the edit can be mirrored into the phrase curve.
+    m_legatoStates = captureAffectedLegatoPhrases(notes, noteIndices);
 }
 
 void ApplyDynamicsCurveCommand::undo()
@@ -589,6 +814,7 @@ void ApplyDynamicsCurveCommand::undo()
             notes[idx].setRenderDirty(true);
         }
     }
+    restoreLegatoPhraseCurves(notes, m_legatoStates);
 
     m_canvas->update();
     emit m_canvas->notesChanged();
@@ -647,6 +873,10 @@ void ApplyDynamicsCurveCommand::redo()
         return {flat, sum / (SAMPLE_COUNT + 1)};
     };
 
+    // Curves the edited members end up with, in their own 0..1 time; mirrored
+    // into any stored legato phrase curve below.
+    QHash<int, Curve> newLocalCurves;
+
     if (m_perNote) {
         // Per-note mode: the chosen curve becomes each note's dynamics shape.
         // Sample at 20 evenly-spaced points so that smooth (cosine) segments in
@@ -657,7 +887,13 @@ void ApplyDynamicsCurveCommand::redo()
         for (int idx : m_noteIndices) {
             if (idx < 0 || idx >= notes.size()) continue;
             Note &note = notes[idx];
-            const Curve &existing = note.getDynamicsCurve();
+            // In a legato chain with a stored phrase curve, the note's own
+            // dynamics curve is dormant - transform its slice of the phrase
+            // curve, which is what the canvas shows and the renderer plays.
+            Curve phraseSlice;
+            const bool inLegatoPhrase =
+                legatoDynamicsEditBase(notes, m_legatoStates, idx, &phraseSlice);
+            const Curve &existing = inLegatoPhrase ? phraseSlice : note.getDynamicsCurve();
 
             // Detect flat curves (e.g., MIDI velocity) to scale envelope proportionally
             auto flatResult = curveBaselineIfFlat(existing);
@@ -680,6 +916,7 @@ void ApplyDynamicsCurveCommand::redo()
             note.setDynamicsCurve(newCurve);
             note.setEnvelopeControlPoints(QStringLiteral("Dynamics"), m_curve);
             note.setRenderDirty(true);
+            newLocalCurves.insert(idx, newCurve);
         }
     } else if (m_noteIndices.size() == 1) {
         // Single note in selection mode: apply the curve across the note's own duration.
@@ -690,7 +927,10 @@ void ApplyDynamicsCurveCommand::redo()
         int idx = m_noteIndices[0];
         if (idx >= 0 && idx < notes.size()) {
             Note &note = notes[idx];
-            const Curve &existingCurve = note.getDynamicsCurve();
+            Curve phraseSlice;
+            const bool inLegatoPhrase =
+                legatoDynamicsEditBase(notes, m_legatoStates, idx, &phraseSlice);
+            const Curve &existingCurve = inLegatoPhrase ? phraseSlice : note.getDynamicsCurve();
 
             // Detect flat curves (e.g., MIDI velocity) to scale envelope proportionally
             auto flatResult = curveBaselineIfFlat(existingCurve);
@@ -712,6 +952,7 @@ void ApplyDynamicsCurveCommand::redo()
             note.setDynamicsCurve(newCurve);
             note.setEnvelopeControlPoints(QStringLiteral("Dynamics"), m_curve);
             note.setRenderDirty(true);
+            newLocalCurves.insert(idx, newCurve);
         }
     } else {
         // Multi-note selection mode: curve spans the whole selection; each note gets
@@ -739,7 +980,11 @@ void ApplyDynamicsCurveCommand::redo()
             double normalizedPos = (noteCenter - startTime) / selectionDuration;
             double curveValue    = evaluateCurve(normalizedPos);
 
-            Curve dynamicsCurve = note.getDynamicsCurve();
+            Curve phraseSlice;
+            const bool inLegatoPhrase =
+                legatoDynamicsEditBase(notes, m_legatoStates, idx, &phraseSlice);
+            const Curve dynamicsCurve =
+                inLegatoPhrase ? phraseSlice : note.getDynamicsCurve();
             const QVector<Curve::Point> &points = dynamicsCurve.getPoints();
             Curve newCurve;
 
@@ -762,8 +1007,11 @@ void ApplyDynamicsCurveCommand::redo()
 
             note.setDynamicsCurve(newCurve);
             note.setRenderDirty(true);
+            newLocalCurves.insert(idx, newCurve);
         }
     }
+
+    applyLegatoPhraseCurveEdits(notes, m_legatoStates, newLocalCurves);
 
     m_canvas->update();
     emit m_canvas->notesChanged();
@@ -3152,6 +3400,7 @@ void ScaleDynamicsCommand::undo()
         if (idx >= 0 && idx < notes.size())
             notes[idx].setDynamicsCurve(m_oldCurves[i]);
     }
+    restoreLegatoPhraseCurves(notes, m_legatoStates);
     m_canvas->update();
     emit m_canvas->notesChanged();
 }
@@ -3165,30 +3414,39 @@ void ScaleDynamicsCommand::redo()
             m_oldCurves.append((idx >= 0 && idx < notes.size())
                                ? notes[idx].getDynamicsCurve()
                                : Curve{});
+        m_legatoStates = captureAffectedLegatoPhrases(notes, m_noteIndices);
         m_firstTime = false;
     }
 
+    QHash<int, Curve> newLocalCurves;
     for (int i = 0; i < m_noteIndices.size(); ++i) {
         int idx = m_noteIndices[i];
         if (idx < 0 || idx >= notes.size()) continue;
         Note &note = notes[idx];
 
-        const Curve &old = m_oldCurves[i];
+        // In a legato chain with a stored phrase curve, the member's own
+        // dynamics curve is dormant - scale the curve that is actually
+        // rendered/displayed (its slice of the phrase curve).
+        Curve phraseSlice;
+        const bool inLegatoPhrase =
+            legatoDynamicsEditBase(notes, m_legatoStates, idx, &phraseSlice);
+        const Curve &old = inLegatoPhrase ? phraseSlice : m_oldCurves[i];
+        Curve newCurve;
         if (old.isEmpty()) {
             // No existing curve — treat as flat 0.5, scale it
-            Curve newCurve;
             double v = qBound(0.0, 0.5 * m_factor, 1.0);
             newCurve.addPoint(0.0, v, 1.0);
             newCurve.addPoint(1.0, v, 1.0);
-            note.setDynamicsCurve(newCurve);
         } else {
-            Curve newCurve;
             for (const Curve::Point &p : old.getPoints())
                 newCurve.addPoint(p.time, qBound(0.0, p.value * m_factor, 1.0), p.pressure);
-            note.setDynamicsCurve(newCurve);
         }
+        note.setDynamicsCurve(newCurve);
         note.setRenderDirty(true);
+        newLocalCurves.insert(idx, newCurve);
     }
+
+    applyLegatoPhraseCurveEdits(notes, m_legatoStates, newLocalCurves);
 
     m_canvas->update();
     emit m_canvas->notesChanged();
@@ -3223,6 +3481,7 @@ void SetBeatDynamicsCommand::undo()
         if (idx >= 0 && idx < notes.size())
             notes[idx].setDynamicsCurve(m_oldCurves[i]);
     }
+    restoreLegatoPhraseCurves(notes, m_legatoStates);
     m_canvas->update();
     emit m_canvas->notesChanged();
 }
@@ -3236,22 +3495,31 @@ void SetBeatDynamicsCommand::redo()
             m_oldCurves.append((idx >= 0 && idx < notes.size())
                                    ? notes[idx].getDynamicsCurve()
                                    : Curve{});
+        m_legatoStates = captureAffectedLegatoPhrases(notes, m_noteIndices);
         m_firstTime = false;
     }
+    QHash<int, Curve> newLocalCurves;
     for (int i = 0; i < m_noteIndices.size(); ++i) {
         int idx = m_noteIndices[i];
         if (idx < 0 || idx >= notes.size()) continue;
         const double factor = m_newDynamics[i];
-        const Curve &old = m_oldCurves[i];
+        Curve phraseSlice;
+        const bool inLegatoPhrase =
+            legatoDynamicsEditBase(notes, m_legatoStates, idx, &phraseSlice);
+        const Curve &old = inLegatoPhrase ? phraseSlice : m_oldCurves[i];
+        Curve newCurve;
         if (old.isEmpty()) {
-            notes[idx].setDynamics(factor);
+            newCurve.addPoint(0.0, factor);
+            newCurve.addPoint(1.0, factor);
         } else {
-            Curve scaled;
             for (const Curve::Point &p : old.getPoints())
-                scaled.addPoint(p.time, qBound(0.0, p.value * factor, 1.0), p.pressure);
-            notes[idx].setDynamicsCurve(scaled);
+                newCurve.addPoint(p.time, qBound(0.0, p.value * factor, 1.0), p.pressure);
         }
+        notes[idx].setDynamicsCurve(newCurve);
+        notes[idx].setRenderDirty(true);
+        newLocalCurves.insert(idx, newCurve);
     }
+    applyLegatoPhraseCurveEdits(notes, m_legatoStates, newLocalCurves);
     m_canvas->update();
     emit m_canvas->notesChanged();
 }
@@ -3492,6 +3760,7 @@ FadeOutNotesCommand::FadeOutNotesCommand(Phrase *phrase,
         else
             m_oldCurves.append(Curve{});
     }
+    m_legatoStates = captureAffectedLegatoPhrases(notes, noteIndices);
 }
 
 void FadeOutNotesCommand::undo()
@@ -3504,6 +3773,7 @@ void FadeOutNotesCommand::undo()
             notes[idx].setRenderDirty(true);
         }
     }
+    restoreLegatoPhraseCurves(notes, m_legatoStates);
     m_canvas->update();
     emit m_canvas->notesChanged();
 }
@@ -3511,10 +3781,16 @@ void FadeOutNotesCommand::undo()
 void FadeOutNotesCommand::redo()
 {
     QVector<Note> &notes = m_phrase->getNotes();
+    QHash<int, Curve> newLocalCurves;
     for (int idx : m_noteIndices) {
         if (idx < 0 || idx >= notes.size()) continue;
         Note &note = notes[idx];
-        const Curve &old = note.getDynamicsCurve();
+        // In a legato chain with a stored phrase curve, fade the slice the
+        // canvas shows / the renderer plays rather than the dormant curve.
+        Curve phraseSlice;
+        const bool inLegatoPhrase =
+            legatoDynamicsEditBase(notes, m_legatoStates, idx, &phraseSlice);
+        const Curve &old = inLegatoPhrase ? phraseSlice : note.getDynamicsCurve();
 
         Curve newCurve;
         // Copy all existing points strictly before startTime
@@ -3530,7 +3806,9 @@ void FadeOutNotesCommand::redo()
 
         note.setDynamicsCurve(newCurve);
         note.setRenderDirty(true);
+        newLocalCurves.insert(idx, newCurve);
     }
+    applyLegatoPhraseCurveEdits(notes, m_legatoStates, newLocalCurves);
     m_canvas->update();
     emit m_canvas->notesChanged();
 }
@@ -3983,9 +4261,12 @@ void SetNoteCurvesBatchCommand::redo()
             }
             m_priorStates.append(ps);
         }
+        if (m_isDynamics)
+            m_legatoStates = captureAffectedLegatoPhrases(notes, m_noteIndices);
         m_firstTime = false;
     }
 
+    QHash<int, Curve> newLocalCurves;
     for (int i = 0; i < m_noteIndices.size(); ++i) {
         int idx = m_noteIndices[i];
         if (idx < 0 || idx >= notes.size()) continue;
@@ -3994,11 +4275,14 @@ void SetNoteCurvesBatchCommand::redo()
         Curve shaped = sampleEnvelopeToCurve(env, m_weight);
         if (m_isDynamics) {
             notes[idx].setDynamicsCurve(shaped);
+            newLocalCurves.insert(idx, shaped);
         } else {
             notes[idx].upsertExpressiveCurve(m_name, shaped);
         }
         notes[idx].setRenderDirty(true);
     }
+    if (m_isDynamics)
+        applyLegatoPhraseCurveEdits(notes, m_legatoStates, newLocalCurves);
 
     m_canvas->update();
     emit m_canvas->notesChanged();
@@ -4021,6 +4305,8 @@ void SetNoteCurvesBatchCommand::undo()
         }
         notes[idx].setRenderDirty(true);
     }
+    if (m_isDynamics)
+        restoreLegatoPhraseCurves(notes, m_legatoStates);
     m_canvas->update();
     emit m_canvas->notesChanged();
     qDebug() << "Undo: Set Note Curves Batch '" << m_name << "' on"

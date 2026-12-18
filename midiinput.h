@@ -6,6 +6,8 @@
 #include <QVector>
 #include <QMutex>
 #include <QElapsedTimer>
+#include <atomic>
+#include <functional>
 #include <vector>
 
 class RtMidiIn;
@@ -61,6 +63,18 @@ public:
     // Copies and clears the captured events (thread-safe).
     QVector<MidiInputEvent> takeEvents();
 
+    // Optional live sink invoked on the RtMidi callback thread for every
+    // captured message (the AudioEngine's live monitor uses this). Set it
+    // before open(); it is read on the callback thread without locking.
+    void setEventSink(std::function<void(const MidiInputEvent &)> sink)
+    {
+        m_sink = std::move(sink);
+    }
+
+    // When false, events are still forwarded to the sink but not stored for
+    // take conversion (monitor-only listening). Thread-safe; default true.
+    void setCapturing(bool on) { m_capturing.store(on, std::memory_order_relaxed); }
+
     QString deviceName() const { return m_deviceName; }
 
 private:
@@ -73,6 +87,8 @@ private:
     mutable QMutex m_mutex;
     QVector<MidiInputEvent> m_events;
     QString m_deviceName;
+    std::function<void(const MidiInputEvent &)> m_sink;
+    std::atomic<bool> m_capturing{true};
 };
 
 #endif // MIDIINPUT_H

@@ -8,9 +8,11 @@
 #include <RtAudio.h>
 #include <memory>
 #include <atomic>
+#include <array>
 #include <mutex>
 #include <cstdint>
 #include <vector>
+#include <QStringList>
 #include <QVector>
 #include <QMap>
 #include <QSet>
@@ -117,6 +119,22 @@ public:
     // Parameter access
     HarmonicGenerator& getGenerator() { return generator; }
 
+    // ---- Live monitor (Record VL70-m dialog) ----
+    // Real-time monitoring of incoming WX5/VL70-m MIDI through a built-in
+    // pure-sine voice or a cloned sounit graph. All setters run on the UI
+    // thread; pushLiveMidiEvent() runs on the RtMidi callback thread and
+    // hands events to the audio callback through a lock-free ring.
+    void setLiveMonitorActive(bool active);
+    bool isLiveMonitorActive() const { return m_liveActive.load(); }
+    void setLiveMonitorSource(int source);  // 0 = sine, 1 = graph
+    void setLiveMonitorGraph(SounitGraph *graphTemplate);  // clones; nullptr clears
+    void setLiveMonitorPitchTable(const QVector<double> &hzByNote);
+    void setLiveMonitorBendRange(double semitones);
+    // Breath-to-volume sensitivity for the live monitor: volume =
+    // breath^(1/sensitivity) — 0.5 = squared, 1.0 = linear, 2.0 = square root.
+    void setLiveMonitorBreathSensitivity(double sensitivity);
+    void pushLiveMidiEvent(unsigned char status, unsigned char data1, unsigned char data2);
+
     // Audio device change detection
     void startDeviceNotifier();
     void stopDeviceNotifier();
@@ -222,6 +240,66 @@ private:
 #ifdef _WIN32
     AudioDeviceNotifier *m_deviceNotifier;
 #endif
+
+    // ---- Live monitor state ----
+    static constexpr int kLiveVoiceCount = 2;
+    static constexpr uint32_t kLiveQueueSize = 256;  // power of two
+    struct LiveMidiEvent {
+        unsigned char status = 0;
+        unsigned char data1 = 0;
+        unsigned char data2 = 0;
+    };
+    struct LiveVoice {
+        bool active = false;
+        bool held = false;
+        bool isLegato = false;
+        bool tailMode = false;
+        bool hasTail = false;
+        int noteNumber = -1;
+        double mappedHz = 440.0;
+        double pitch = 440.0;
+        double dyn = 0.0;      // per-voice breath level: 0 at note-on, follows breath
+        double gate = 0.0;
+        double progress = 0.0;
+        double phase = 0.0;
+        uint64_t age = 0;
+        size_t tailSilenceRun = 0;
+        size_t tailSamples = 0;
+    };
+
+    void mixLiveMonitor(float *buffer, unsigned int nFrames);
+    void handleLiveMidiEvent(const LiveMidiEvent &ev, int source);
+    int allocateLiveVoice();
+    void resetLiveVoices();
+    void clearLiveGraphs();
+
+    // SPSC ring: MIDI callback thread writes, audio callback reads.
+    std::array<LiveMidiEvent, kLiveQueueSize> m_liveQueue;
+    std::atomic<uint32_t> m_liveQueueHead{0};
+    std::atomic<uint32_t> m_liveQueueTail{0};
+    std::atomic<bool> m_liveActive{false};
+    std::atomic<bool> m_liveResetRequested{false};
+    std::atomic<int> m_liveSource{0};
+    std::atomic<double> m_liveBendRange{2.0};
+    std::atomic<double> m_liveBreathSensitivity{1.0};
+    std::array<std::atomic<double>, 128> m_livePitchHz;
+    std::atomic<uint32_t> m_liveGraphGeneration{0};
+    std::mutex m_liveMutex;
+    std::array<SounitGraph*, kLiveVoiceCount> m_liveGraphs{{nullptr, nullptr}};
+
+    // Audio-thread-only live monitor state.
+    LiveVoice m_liveVoices[kLiveVoiceCount];
+    int m_liveCurrentNote = -1;
+    bool m_liveSawBreath = false;
+    double m_liveBreath = 0.0;
+    bool m_liveSawCc7 = false;
+    double m_liveCc7 = 0.0;
+    double m_liveBendSemis = 0.0;
+    double m_liveSmoothedBend = 0.0;
+    uint64_t m_liveAge = 0;
+    int m_liveAudioSource = 0;
+    uint32_t m_liveAudioGraphGen = 0;
+    bool m_liveWasActive = false;
 };
 
 #endif // AUDIOENGINE_H

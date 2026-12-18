@@ -271,6 +271,13 @@ public:
     // Transport anchor used by the next play/record pass (ms).
     double getPlaybackStartPosition() const { return playbackStartPosition; }
 
+    // Current transport position while playing (updated by the playback timer).
+    double getPlaybackTime() const { return playbackStartTime; }
+    bool isTransportPlaying() const { return isPlaying; }
+
+    // Shared audio engine (live monitoring, etc.).
+    AudioEngine* getAudioEngine() const { return audioEngine; }
+
     // Update specified track with loaded sounit info
     void updateSounitTrack(int trackIndex, const QString &sounitName, const QColor &sounitColor);
 
