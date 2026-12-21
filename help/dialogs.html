@@ -1430,13 +1430,15 @@ and export normally needs no re-render.</td>
 </table>
 <h3 id="interaction-flow-8">Interaction Flow</h3>
 <ol type="1">
-<li>Dialog opens with single-file mode selected and the default export
-path pointing to the user’s Music folder.</li>
+<li>Dialog opens with single-file mode selected. The folder is the last
+one exports were saved to; on first use it is the folder projects are
+saved in, falling back to the user’s Music folder. The chosen export
+folder is remembered after each export.</li>
 <li><strong>Switching export mode</strong> updates the UI:
 <ul>
 <li><strong>Single file</strong>: Track info label hides. If the path
 doesn’t end in <code>.wav</code>, it resets to
-<code>Music/ProjectName.wav</code>.</li>
+<code>ProjectName.wav</code> in the default export folder.</li>
 <li><strong>Separate files</strong>: Track info label appears showing
 track count. If the path ends in <code>.wav</code>, it strips the
 filename and shows just the directory.</li>

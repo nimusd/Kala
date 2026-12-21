@@ -50,6 +50,20 @@ static QString formatLength(double ms)
         .arg(seconds, 2, 10, QChar('0'));
 }
 
+// Remembered export folder, else the folder projects are saved in, else Music.
+static QString defaultExportDir()
+{
+    QSettings settings;
+    QString dir = settings.value("lastDirectory/export").toString();
+    if (dir.isEmpty()) {
+        dir = settings.value("lastDirectory/project").toString();
+    }
+    if (dir.isEmpty()) {
+        dir = QStandardPaths::writableLocation(QStandardPaths::MusicLocation);
+    }
+    return dir;
+}
+
 void ExportAudioDialog::setupUI()
 {
     QVBoxLayout *mainLayout = new QVBoxLayout(this);
@@ -82,12 +96,7 @@ void ExportAudioDialog::setupUI()
     QHBoxLayout *locationLayout = new QHBoxLayout(locationBox);
 
     editExportPath = new QLineEdit(this);
-    // Default to user's music folder with project name
-    QString defaultPath = QStandardPaths::writableLocation(QStandardPaths::MusicLocation);
-    if (!defaultPath.isEmpty()) {
-        defaultPath += "/" + m_projectName + ".wav";
-    }
-    editExportPath->setText(defaultPath);
+    editExportPath->setText(defaultExportDir() + "/" + m_projectName + ".wav");
 
     btnBrowse = new QPushButton("Browse...", this);
 
@@ -160,15 +169,16 @@ void ExportAudioDialog::setupUI()
 void ExportAudioDialog::onBrowseClicked()
 {
     QString path;
-    QSettings settings;
 
     // Use current path, or fall back to remembered directory
     QString startDir = editExportPath->text();
     if (startDir.isEmpty()) {
-        startDir = settings.value("lastDirectory/export", QStandardPaths::writableLocation(QStandardPaths::MusicLocation)).toString();
+        startDir = defaultExportDir();
     }
 
-    if (radioSingleFile->isChecked()) {
+    const bool separateFiles = radioSeparateFiles->isChecked();
+
+    if (!separateFiles) {
         // Single file: select save file path
         path = QFileDialog::getSaveFileName(
             this,
@@ -185,8 +195,6 @@ void ExportAudioDialog::onBrowseClicked()
 
     if (!path.isEmpty()) {
         editExportPath->setText(path);
-        // Remember the directory for next time
-        settings.setValue("lastDirectory/export", QFileInfo(path).absolutePath());
     }
 }
 
@@ -197,7 +205,7 @@ void ExportAudioDialog::onExportModeChanged(int buttonId)
 
     // Update default path based on mode
     QString currentPath = editExportPath->text();
-    QString basePath = QStandardPaths::writableLocation(QStandardPaths::MusicLocation);
+    QString basePath = defaultExportDir();
 
     if (buttonId == 0) {
         // Single file mode - suggest .wav file path

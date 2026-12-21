@@ -5232,6 +5232,14 @@ void KalaMain::onExportAudio()
         return;
     }
 
+    // Remember the chosen folder for next time
+    {
+        QSettings exportSettings;
+        exportSettings.setValue("lastDirectory/export",
+            mode == ExportAudioDialog::SeparateFiles ? exportPath
+                                                     : QFileInfo(exportPath).absolutePath());
+    }
+
     // Warn before re-rendering at a different rate: the cached renders were
     // made at the audio device rate, the export runs at the project rate.
     // A silent full re-render here made exports look mysteriously slow.
