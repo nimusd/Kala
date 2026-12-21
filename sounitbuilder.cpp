@@ -369,13 +369,18 @@ void SounitBuilder::rebuildGraph(int trackIndex, bool rebuildTrackGraph)
         bool isValid = audioEngine->hasGraph(trackIndex);
 
         // A graph containing a VL70-m container is valid for MIDI playback even
-        // without an audio signal chain - don't warn about it.
-        bool hasMidiContainer = false;
+        // without an audio signal chain - don't warn about it. A Harmonic
+        // Generator only outputs a spectrum and is expected to be incomplete
+        // while the user wires it up to a Spectrum to Signal - don't warn either.
+        bool skipInvalidGraphWarning = false;
         for (Container *c : containerList) {
-            if (c->getName() == "VL70-m") { hasMidiContainer = true; break; }
+            if (c->getName() == "VL70-m" || c->getName() == "Harmonic Generator") {
+                skipInvalidGraphWarning = true;
+                break;
+            }
         }
 
-        if (!isValid && !containerList.isEmpty() && !hasMidiContainer && !m_suppressInvalidGraphWarning) {
+        if (!isValid && !containerList.isEmpty() && !skipInvalidGraphWarning && !m_suppressInvalidGraphWarning) {
             QMessageBox::warning(this, "Invalid Graph Connection",
                                "The connection you made creates an invalid graph.\n\n"
                                "The audio engine has reverted to direct mode.\n\n"
