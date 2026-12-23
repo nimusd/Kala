@@ -1,15 +1,11 @@
 #include "irconvolution.h"
+#include "fftwplannerlock.h"
 #include <cmath>
 #include <cstring>
 #include <algorithm>
-#include <mutex>
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
-
-// FFTW's planner uses global state and is not thread-safe.
-// All plan creation/destruction must be serialized with this mutex.
-static std::mutex s_fftwPlanMutex;
 
 IRConvolution::IRConvolution(double sampleRate)
     : m_sampleRate(sampleRate)
@@ -124,27 +120,27 @@ IRConvolution::~IRConvolution()
 
 void IRConvolution::allocateFftwBuffers()
 {
+    // FFTW allocation and plan creation touch global state — serialize them
+    // across threads with the shared FFTW planner lock.
+    std::lock_guard<std::mutex> lock(fftwPlannerMutex());
+
     m_specSize   = m_fftSize / 2 + 1;
     m_realBuf    = fftwf_alloc_real(m_fftSize);
     m_complexBuf = fftwf_alloc_complex(m_specSize);
     m_accumBuf   = fftwf_alloc_complex(m_specSize);
 
-    // Plan creation touches FFTW global state — must be serialized across threads.
     // FFTW_ESTIMATE skips benchmarking so the lock is held for only microseconds.
-    {
-        std::lock_guard<std::mutex> lock(s_fftwPlanMutex);
-        m_planForward = fftwf_plan_dft_r2c_1d(m_fftSize, m_realBuf, m_complexBuf, FFTW_ESTIMATE);
-        m_planInverse = fftwf_plan_dft_c2r_1d(m_fftSize, m_accumBuf, m_realBuf,   FFTW_ESTIMATE);
-    }
+    m_planForward = fftwf_plan_dft_r2c_1d(m_fftSize, m_realBuf, m_complexBuf, FFTW_ESTIMATE);
+    m_planInverse = fftwf_plan_dft_c2r_1d(m_fftSize, m_accumBuf, m_realBuf,   FFTW_ESTIMATE);
 }
 
 void IRConvolution::freeFftwBuffers()
 {
-    {
-        std::lock_guard<std::mutex> lock(s_fftwPlanMutex);
-        if (m_planForward) { fftwf_destroy_plan(m_planForward); m_planForward = nullptr; }
-        if (m_planInverse) { fftwf_destroy_plan(m_planInverse); m_planInverse = nullptr; }
-    }
+    std::lock_guard<std::mutex> lock(fftwPlannerMutex());
+
+    if (m_planForward) { fftwf_destroy_plan(m_planForward); m_planForward = nullptr; }
+    if (m_planInverse) { fftwf_destroy_plan(m_planInverse); m_planInverse = nullptr; }
+
     if (m_realBuf)    { fftwf_free(m_realBuf);    m_realBuf    = nullptr; }
     if (m_complexBuf) { fftwf_free(m_complexBuf); m_complexBuf = nullptr; }
     if (m_accumBuf)   { fftwf_free(m_accumBuf);   m_accumBuf   = nullptr; }

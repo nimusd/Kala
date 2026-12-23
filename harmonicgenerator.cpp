@@ -1,5 +1,6 @@
 #include "harmonicgenerator.h"
 #include "containersettings.h"
+#include "fftwplannerlock.h"
 #include <fftw3.h>
 #include <algorithm>
 #include <cstring>
@@ -325,6 +326,14 @@ void HarmonicGenerator::generatePadWavetable(double fundHz, double sr)
     int N = padFftSize;
     double freqPerBin = sr / static_cast<double>(N);
 
+    padWavetable.resize(N);
+    float maxVal = 0.0f;
+
+    // FFTW's allocator/planner use global state and are not thread-safe: the
+    // background note renderer calls this from several worker threads, so every
+    // FFTW call here shares the planner mutex with IRConvolution.
+    std::lock_guard<std::mutex> lock(fftwPlannerMutex());
+
     // Allocate FFTW-aligned frequency-domain buffer (complex interleaved: [0]=real, [1]=imag)
     fftwf_complex* freqBuf = fftwf_alloc_complex(N);
     std::memset(freqBuf, 0, N * sizeof(fftwf_complex));
@@ -389,8 +398,6 @@ void HarmonicGenerator::generatePadWavetable(double fundHz, double sr)
     fftwf_free(freqBuf);
 
     // Extract real part and normalize
-    padWavetable.resize(N);
-    float maxVal = 0.0f;
     for (int i = 0; i < N; i++) {
         padWavetable[i] = timeBuf[i][0];
         float absVal = std::abs(padWavetable[i]);
