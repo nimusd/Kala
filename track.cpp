@@ -1563,14 +1563,26 @@ QVector<Track::LegatoChainInfo> Track::computeLegatoChains(const QList<Note> &no
     });
 
     // Who continues whom: the predecessor is the closest earlier note on the
-    // same variation (same graph = same state to continue from).
-    QHash<int, int> lastOfVariation;   // variationIndex -> list index of its last note
+    // same variation (same graph = same state to continue from) that the note
+    // actually abuts. Notes that merely overlap it in time are skipped — an
+    // unrelated note crossing a phrase must not sever the link between its
+    // members.
+    QHash<int, QVector<int>> earlierOfVariation;   // variationIndex -> indices, start order
     for (int k = 0; k < n; ++k) {
         const int idx = order[k];
         const Note &note = notes[idx];
 
-        const int prevIdx = lastOfVariation.value(note.getVariationIndex(), -1);
-        if (prevIdx >= 0 && note.isLegato() && Track::legatoConnects(notes[prevIdx], note)) {
+        int prevIdx = -1;
+        if (note.isLegato()) {
+            const QVector<int> &earlier = earlierOfVariation[note.getVariationIndex()];
+            for (int j = earlier.size() - 1; j >= 0; --j) {
+                if (Track::legatoConnects(notes[earlier[j]], note)) {
+                    prevIdx = earlier[j];
+                    break;
+                }
+            }
+        }
+        if (prevIdx >= 0) {
             info[idx].isContinuation = true;
             info[idx].chainFirst = info[prevIdx].chainFirst >= 0
                                    ? info[prevIdx].chainFirst : prevIdx;
@@ -1578,7 +1590,7 @@ QVector<Track::LegatoChainInfo> Track::computeLegatoChains(const QList<Note> &no
             info[idx].chainFirst = idx;
         }
         info[idx].chainLast = idx;
-        lastOfVariation[note.getVariationIndex()] = idx;
+        earlierOfVariation[note.getVariationIndex()].append(idx);
     }
 
     // A chain ends at its latest member.
